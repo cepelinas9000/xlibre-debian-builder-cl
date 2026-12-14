@@ -62,10 +62,7 @@ confflags = \
 	-D dtrace=false \
 	\
 	-D int10=x86emu \
-	-D dpms=true \
-	-D xf86bigfont=false \
 	-D xres=true \
-	-D dga=true \
 	-D linux_apm=false \
 	-D linux_acpi=false \
 	-D mitshm=true

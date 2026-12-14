@@ -1,1 +1,2 @@
 ../../build-source/xlibre-server.tar.* usr/src
+/usr/share/xorg-server/abi/*
