@@ -1,0 +1,8 @@
+XLibre Debian
+-------------
+
+Build tools for XLibre Debian forked from https://github.com/xlibre-debian/xlibre-debian
+
+The difference is:
+1. all debian control directories are in "debian-meta"
+2. 

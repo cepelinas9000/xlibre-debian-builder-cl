@@ -1,0 +1,26 @@
+XLibre Debian
+-------------
+
+Build tools for XLibre Debian forked from https://github.com/xlibre-debian/xlibre-debian
+
+The difference is:
+1. all debian control directories are in "debian-meta"
+2. packages are built in chained order
+3. xserver have 3 profiles
+
+
+
+notes
+------
+
+There are 3 profiles for package building (it for nvidia drivers):
+1. no profile - only for recent nvidia driver
+2. pkg.xlibre.legacy470 - the X server pretends uses older abi for nvidia driver
+3. pkg.xlibre.legacy340 - it for old nvidia driver uses extra padding in internal structures
+
+If you not using nvidia, any profile with be suffient. To use legacy470 and legacy340 profiles with according nvidia drivers, even we are
+very carefull with ABI without having driver source code there can be something overlooked when driver touches core structures.
+
+
+
+

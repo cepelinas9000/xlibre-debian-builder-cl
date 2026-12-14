@@ -1,0 +1,5 @@
+git-repos
+/workspace/*
+!/workspace/.empty
+/git-repos/*/
+!/git-repos/.empty

@@ -1,0 +1,222 @@
+#!/usr/bin/make -f
+
+include debian/rules.flags
+
+include /usr/share/dpkg/architecture.mk
+
+ifeq ($(DEB_HOST_ARCH_OS), linux)
+deb_udevdir = $(shell pkg-config --variable=udevdir udev)
+endif
+
+ifeq (,$(filter noudeb, $(DEB_BUILD_PROFILES)))
+  with_udeb = yes
+endif
+
+# ---------------------------------------------------------------------------
+# Flavour-variant support
+#
+# The control file declares three flavoured variants of
+#   xserver-xlibre-core, xserver-xlibre-dev, xserver-xlibre-legacy
+# each gated on a distinct Build-Profile.  When a flavour profile is
+# active, PKG_SUFFIX is non-empty and dh_install needs a matching
+# debian/<pkg>$(PKG_SUFFIX).install file.  We create those as symlinks
+# to the base .install files so a single source of truth is kept.
+# ---------------------------------------------------------------------------
+variant_install_bases = xserver-xlibre-core xserver-xlibre-dev xserver-xlibre-legacy
+
+.PHONY: prepare-variant-install-files
+prepare-variant-install-files:
+ifneq (,$(PKG_SUFFIX))
+	@set -e; for base in $(variant_install_bases); do \
+	  if [ -e debian/$$base.install ] && [ ! -e debian/$$base$(PKG_SUFFIX).install ]; then \
+	    echo "prepare-variant-install-files: ln -s $$base.install debian/$$base$(PKG_SUFFIX).install"; \
+	    ln -s $$base.install debian/$$base$(PKG_SUFFIX).install; \
+	  fi; \
+	done
+endif
+
+%:
+	dh $@ --with quilt --buildsystem=meson
+
+override_dh_autoreconf-arch: abibumpcheck
+	dh_autoreconf
+
+override_dh_autoreconf-indep:
+	dh_autoreconf
+	mkdir -p build-source
+	tar \
+	--owner=0 --group=0 \
+	--transform 's,^,xlibre-server/,' \
+	--exclude=debian \
+	--exclude=autom4te.cache \
+	--exclude=build-source \
+	--sort=name \
+	--mtime=@$(SOURCE_DATE_EPOCH) \
+	--clamp-mtime \
+	--mode=u+rw,go+r,go-w,a-s \
+	-cf - * | xz > build-source/xlibre-server.tar.xz
+
+override_dh_auto_configure:
+	$(vars) dh_auto_configure --builddirectory=debian/build/main -- \
+		$(confflags) \
+		$(confflags_main)
+ifeq ($(with_udeb),yes)
+	$(vars) dh_auto_configure --builddirectory=debian/build/udeb -- \
+		$(confflags) \
+		$(confflags_udeb)
+endif
+
+override_dh_auto_build:
+	dh_auto_build --builddirectory=debian/build/main
+ifeq ($(with_udeb),yes)
+	dh_auto_build --builddirectory=debian/build/udeb
+endif
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	dh_auto_test --builddirectory=debian/build/main -- -j1 --verbose
+	# Check basic functionality of Xvfb
+	PATH="debian/build/main/hw/vfb:$$PATH" sh debian/local/xvfb-run -a -e /proc/self/fd/2 -s -noreset xdpyinfo
+endif
+
+override_dh_auto_install:
+	dh_auto_install --builddirectory=debian/build/main \
+		--destdir=debian/tmp/main
+ifeq ($(with_udeb),yes)
+	dh_auto_install --builddirectory=debian/build/udeb \
+		--destdir=debian/tmp/udeb
+endif
+
+	# torvalds was right?
+	rm -f debian/tmp/main/usr/share/X11/xorg.conf.d/10-nvidia.conf
+	rm -f debian/tmp/main/usr/share/X11/xorg.conf.d/10-nvidia-modules.conf
+	mv debian/tmp/main/etc/X11/xorg.conf.d/10-nvidia.conf.debian debian/tmp/main/etc/X11/xorg.conf.d/10-nvidia-debian.conf
+	mv debian/tmp/main/etc/X11/xorg.conf.d/10-nvidia-modules.conf.debian debian/tmp/main/etc/X11/xorg.conf.d/10-nvidia-modules-debian.conf
+
+	# oh, yuck.
+	find debian/tmp/*/usr/lib/xorg -type f -name '*.la' -delete
+
+ifeq ($(with_udeb),yes)
+	# remove modules not needed in d-i
+	rm -rf debian/tmp/udeb/usr/lib/xorg/modules/multimedia
+	rm -f debian/tmp/udeb/usr/lib/xorg/modules/libxaa.so
+	rm -f debian/tmp/udeb/usr/lib/xorg/modules/libexa.so
+	rm -f debian/tmp/udeb/usr/lib/xorg/modules/libwfb.so
+	rm -f debian/tmp/udeb/usr/lib/xorg/modules/libxf8_16bpp.so
+
+	# we don't ship these from the udeb build, needed for dh_install
+	# --fail-missing
+	rm -rf debian/tmp/udeb/var/lib/xkb/README.compiled
+	rm -rf debian/tmp/udeb/usr/bin/X
+	rm -rf debian/tmp/udeb/usr/include
+	rm -rf debian/tmp/udeb/usr/share/aclocal
+	rm -rf debian/tmp/udeb/usr/share/man
+	rm -rf debian/tmp/udeb/usr/lib/*/pkgconfig
+endif
+
+	install -m 755 debian/local/xvfb-run debian/tmp/main/usr/bin
+	# Make sure Xvfb at least starts up
+	PATH=debian/tmp/main/usr/bin/:/bin:/usr/bin \
+	  debian/tmp/main/usr/bin/xvfb-run -s "-screen 0 1280x1024x24 -nolisten tcp -noreset" true
+
+	install debian/local/xvfb-run.1 debian/tmp/main/usr/share/man/man1
+ifneq ($(DEB_HOST_ARCH_OS), linux)
+	install -d debian/tmp/main/usr/share/X11/xorg.conf.d
+	install -m 644 debian/local/10-*.conf debian/tmp/main/usr/share/X11/xorg.conf.d
+  ifeq ($(with_udeb),yes)
+	install -d debian/tmp/udeb/usr/share/X11/xorg.conf.d
+	install -m 644 debian/local/10-*.conf debian/tmp/udeb/usr/share/X11/xorg.conf.d
+  endif
+endif
+
+# Only read the first line, the rest of the file is used to determine
+# when the minimal version is to be bumped:
+SERVERMINVER = debian/serverminver
+serverminver = $(shell head -1 $(SERVERMINVER))
+
+.PHONY: abibumpcheck
+abibumpcheck: debian/serverminver
+	@echo Checking for the need of an ABI bump
+	# Build an updated version of the file:
+	head -1 $(SERVERMINVER) > $(SERVERMINVER).new
+	perl -ne 'print "$$1:$$2.$$3\n" if /^#define\s+(ABI_(?:VIDEODRV|XINPUT)_VERSION)\s+SET_ABI_VERSION\(\s*(\d+)\s*,\s*(\d+)\s*\)/' include/xf86Module.h|sort >> $(SERVERMINVER).new
+	# Compare both files:
+	@if ! cmp --quiet $(SERVERMINVER) $(SERVERMINVER).new; then \
+	echo "serverminver bump required, ABI changed!";\
+	echo "When bumping major or minor, always bump required xlibre-server minimum";\
+	echo "version too, the newly built drivers are not backwards compatible!";\
+	diff -u $(SERVERMINVER) $(SERVERMINVER).new; \
+	exit 1; \
+	else \
+	echo "ABI unchanged"; \
+	rm -f $(SERVERMINVER).new; \
+	fi
+
+override_dh_fixperms-arch:
+	dh_fixperms
+	chown root:root $(CURDIR)/debian/xserver-xlibre-legacy$(PKG_SUFFIX)/usr/lib/xorg/Xorg.wrap
+	chmod ug+s     $(CURDIR)/debian/xserver-xlibre-legacy$(PKG_SUFFIX)/usr/lib/xorg/Xorg.wrap
+
+override_dh_install: prepare-variant-install-files
+ifeq ($(with_udeb),yes)
+	dh_install -pxserver-xlibre-core-udeb --sourcedir=debian/tmp/udeb
+endif
+	dh_install --remaining-packages --sourcedir=debian/tmp/main
+	install -d $(CURDIR)/debian/xserver-xlibre-dev$(PKG_SUFFIX)/usr/share/xserver-xorg
+	# Extract only the major ABI version:
+	set -e; \
+		abi_videodrv=`PKG_CONFIG_PATH=debian/tmp/main/usr/lib/$(DEB_HOST_MULTIARCH)/pkgconfig pkg-config --variable=abi_videodrv xorg-server|cut -d . -f 1`; \
+		test -n "$$abi_videodrv"; echo videoabi=xorg-video-abi-$$abi_videodrv > debian/xserver-xlibre-core$(PKG_SUFFIX).substvars && \
+		echo "xorg-video-abi-$$abi_videodrv, xserver-xlibre-core$(PKG_SUFFIX) (>= $(serverminver))" > debian/xserver-xlibre-dev$(PKG_SUFFIX)/usr/share/xserver-xorg/videodrvdep
+	set -e; \
+		abi_xinput=`PKG_CONFIG_PATH=debian/tmp/main/usr/lib/$(DEB_HOST_MULTIARCH)/pkgconfig pkg-config --variable=abi_xinput xorg-server|cut -d . -f 1`; \
+		test -n "$$abi_xinput"; echo inputabi=xorg-input-abi-$$abi_xinput >> debian/xserver-xlibre-core$(PKG_SUFFIX).substvars && \
+		echo "xorg-input-abi-$$abi_xinput, xserver-xlibre-core$(PKG_SUFFIX) (>= $(serverminver))" > debian/xserver-xlibre-dev$(PKG_SUFFIX)/usr/share/xserver-xorg/xinputdep
+
+ifeq ($(with_udeb),yes)
+	# The udeb uses the same substvars:
+	cp debian/xserver-xlibre-core$(PKG_SUFFIX).substvars debian/xserver-xlibre-core-udeb.substvars
+endif
+
+	# save the configure flags so that packages like vnc, tightvnc, tigervnc
+	# know how the package was built.
+	echo 'xserver_confflags = $(confflags) $(confflags_main)' \
+		> debian/xserver-xlibre-dev$(PKG_SUFFIX)/usr/share/xserver-xorg/configure_flags.mk
+
+	install -m 755 -d debian/xserver-xlibre-core$(PKG_SUFFIX)/usr/share/bug/xserver-xorg-core
+	install -m 755 debian/xserver-xlibre-core.bug.script debian/xserver-xlibre-core$(PKG_SUFFIX)/usr/share/bug/xserver-xorg-core/script
+ifeq ($(DEB_HOST_ARCH_OS), linux)
+	install -d debian/xserver-xlibre-core$(PKG_SUFFIX)$(deb_udevdir)/rules.d
+	install -m 644 debian/local/64-xorg-xkb.rules debian/xserver-xlibre-core$(PKG_SUFFIX)$(deb_udevdir)/rules.d
+  ifeq ($(with_udeb),yes)
+	install -d debian/xserver-xlibre-core-udeb$(deb_udevdir)/rules.d
+	install -m 644 debian/local/64-xorg-xkb.rules debian/xserver-xlibre-core-udeb$(deb_udevdir)/rules.d
+  endif
+endif
+
+override_dh_missing-indep:
+	dh_missing -i -X udeb/
+
+override_dh_missing-arch:
+	dh_missing --fail-missing
+
+override_dh_clean:
+	dh_clean
+	rm -rf debian/build
+	rm -rf build-source
+	# Remove flavour-variant .install symlinks created by
+	# prepare-variant-install-files.  Only symlinks are removed, so any
+	# real files checked into the tree are preserved.
+	@set -e; for base in $(variant_install_bases); do \
+	  for suf in legacy470 legacy340; do \
+	    if [ -L debian/$$base$$suf.install ]; then \
+	      rm -f debian/$$base$$suf.install; \
+	    fi; \
+	  done; \
+	done
+
+override_dh_builddeb:
+	dh_builddeb $(skip_packages)
+
+override_dh_gencontrol:
+	dh_gencontrol $(skip_packages)
