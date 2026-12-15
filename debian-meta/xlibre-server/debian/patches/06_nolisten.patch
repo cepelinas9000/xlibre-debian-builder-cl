@@ -1,0 +1,34 @@
+From 9bb3dfdc2fcd5e014f51c5cf2023bf092b834f79 Mon Sep 17 00:00:00 2001
+From: Tautvis <gtautvis@gmail.com>
+Date: Tue, 15 Dec 2026 17:49:31 +0200
+Subject: [PATCH] os: make "-nolisten local" no-op on linux
+
+Make "-nolisten local" no-op and complain loudly. XLibre don't support
+abstract unix sockets, but software due historicaly resons uses this
+parameter to disable abstract socket.
+
+Signed-off-by: Tautvis <gtautvis@gmail.com>
+---
+ os/Xtrans.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/os/Xtrans.c b/os/Xtrans.c
+index f97a0d3037f..a7151450cc8 100644
+--- a/os/Xtrans.c
++++ b/os/Xtrans.c
+@@ -589,6 +589,15 @@ int _XSERVTransReceived (const char * protocol)
+ 
+ int _XSERVTransNoListen (const char * protocol)
+ {
++
++#ifdef __linux__
++    /* We need this, due historical reasons. The "-nolisten local" after 436458b5a3e678638e9a0724030d21f3f0bab4b5  disables unix file socket*/
++    if (strcmp(protocol,"local") == 0){
++        prmsg (1,"TransNoListen: \"-nolisten local\" is no-op on linux , see https://github.com/X11Libre/xserver/commit/436458b5a3e678638e9a0724030d21f3f0bab4b5\n");
++        return 0;
++    }
++#endif
++
+    Xtransport *trans;
+    int i = 0, ret = 0;
+ 

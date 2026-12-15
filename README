@@ -1,26 +1,39 @@
 XLibre Debian
 -------------
 
-Build tools for XLibre Debian forked from https://github.com/xlibre-debian/xlibre-debian
+Build tools for XLibre Debian, forked from https://github.com/xlibre-debian/xlibre-debian
 
-The difference is:
-1. all debian control directories are in "debian-meta"
-2. packages are built in chained order
-3. xserver have 3 profiles
+The differences are:
+1. The X Server and drivers are built at the same time. This takes time and space, but they are “small” by modern standards as C projects (most of the time goes into configuration).
+2. Builds should be very hermetic — client tools are installed (xauth & similar), but nothing more.
+3. The tool uses the current host as the sbuild base + backports if necessary — this should increase stability and compatibility.
+4. The builds are literally permutations, and there are a huge number of them (4 branches * 3 profiles (NVIDIA padding, NVIDIA extra switches) -> 12 X servers are built * drivers).
+5. All Debian control directories are in “debian-meta” — the Debian control files and upstream are split (there is a script to synchronize versions).
+6. Something needs to be done about versions — we will try to keep them eventually consistent (updates are reflected in the version), but they will vary during updates until they are normalized.
+7. Packages are built in a chained order.
+8. Heavily LLM-generated — but it does its job on the happy path (that’s why obligatory.jpg exists).
 
+TODO
+====
 
+1. Use YAML or similar for the build order.
+2. Add tuning flags per distribution/version in the YAML file.
+3. Allow local patches and GitHub PRs (unreleased upstream patches) with the ability to scrape them — and somehow reflect them in versions and suites.*
 
-notes
+* It is for cases when we need to test something or fix something already landed to enable rapid deployment.
+
+Notes
 ------
 
-There are 3 profiles for package building (it for nvidia drivers):
-1. no profile - only for recent nvidia driver
-2. pkg.xlibre.legacy470 - the X server pretends uses older abi for nvidia driver
-3. pkg.xlibre.legacy340 - it for old nvidia driver uses extra padding in internal structures
+There are 3 profiles for package building (for NVIDIA drivers):
+1. No profile — only for recent NVIDIA driver.
+2. pkg.xlibre.legacy470 — the X server pretends to use an older ABI for the NVIDIA driver.
+3. pkg.xlibre.legacy340 — for old NVIDIA drivers; uses extra legacy functionality.
 
-If you not using nvidia, any profile with be suffient. To use legacy470 and legacy340 profiles with according nvidia drivers, even we are
-very carefull with ABI without having driver source code there can be something overlooked when driver touches core structures.
+If you are not using NVIDIA, any profile will be sufficient. Use the legacy470 and legacy340 profiles with the corresponding NVIDIA drivers. We are very careful with ABI; there are chances that under certain hardware configurations and circumstances, the driver touches something in the core. These profiles serve as a “quick” method to test without any compilation on the user’s system.
 
+Testing out directory
+======
 
-
-
+XXX
+                        

@@ -1,0 +1,5 @@
+Types: deb
+URIs: file:/[ABS_PATH_TO_HERE]/devuan-xlibre20261215
+Suites: excalibur
+Components: release-25.2/modern
+Signed-By: /[ABS_PATH_TO_HERE]/devuan-xlibre20261215/cepelinas9000-distros-signing-key.asc

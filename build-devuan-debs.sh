@@ -2,4 +2,4 @@
 
 # devuan have nosystemd
 
-BUILD_PROFILES=nosystemd ./03-build-all.sh
+BACKPORTS=1 BUILD_PROFILES=nosystemd ./03-build-all.sh

@@ -40,6 +40,9 @@ GIT_REPOS="$SCRIPT_DIR/git-repos"
 WORKSPACE="$SCRIPT_DIR/workspace"
 OUT="$SCRIPT_DIR/out"
 BOOTSTRAP_REPO="$OUT/_bootstrap"
+LOGS_DIR="$OUT/logs"
+
+EXTRA_SOURCES_DIR="$SCRIPT_DIR/extra-sources"
 
 # ===========================================================================
 # OS family + host codename + mirror/keyring/components detection
@@ -122,30 +125,166 @@ _keyring_package() {
     esac
 }
 
+# ---------------------------------------------------------------------------
+# Backports + extra apt repositories
+# ---------------------------------------------------------------------------
+BACKPORTS="${BACKPORTS:-0}"
+BACKPORTS_COMPONENTS="${BACKPORTS_COMPONENTS:-}"
+
+# ---------------------------------------------------------------------------
+# Apt cache
+# ---------------------------------------------------------------------------
+USE_APT_CACHE="${USE_APT_CACHE:-auto}"
+APT_PROXY="${APT_PROXY:-}"
+
+_backports_components() {
+    if [[ -n "${BACKPORTS_COMPONENTS:-}" ]]; then
+        printf '%s' "$BACKPORTS_COMPONENTS"
+        return
+    fi
+    case "$OS_FAMILY" in
+        ubuntu) printf 'main restricted universe multiverse' ;;
+        *)      printf 'main' ;;
+    esac
+}
+
+_generate_backports_content() {
+    local comp; comp=$(_backports_components)
+    cat <<EOF
+Types: deb deb-src
+URIs: ${MIRROR}
+Suites: ${SUITE}-backports
+Components: ${comp}
+Enabled: yes
+Signed-By: ${KEYRING}
+EOF
+}
+
+_extra_source_files() {
+    local d="$EXTRA_SOURCES_DIR"
+    [[ -d "$d" ]] || return 0
+    local f
+    for f in "$d"/*.sources "$d"/*.list; do
+        [[ -f "$f" ]] && printf '%s\n' "$f"
+    done
+}
+
+# Emit shell commands that write the source files into a chroot.
+# $1 = path prefix:   '$1'  for mmdebstrap hooks (chroot is $1),
+#                     ''    for in-chroot sbuild commands (root is /).
+#
+# Each emitted command is terminated by a newline; there is NO leading ';'.
+# NOTE: do NOT emit "printf '%s' ..." here.  sbuild's unshare backend passes
+# --chroot-setup-commands strings through a printf-style expansion, so any
+# literal "%s" in the command gets substituted (into "bash -i </dev/tty …").
+# Use "echo '<b64>'" instead — base64 alphabet contains no '%', and `base64
+# -d` ignores the trailing newline that `echo` adds.
+_sources_setup_cmds() {
+    local prefix="$1"
+    local p="${prefix}/"
+    local out=""
+
+    if [[ "$BACKPORTS" == "1" ]]; then
+        local content b64
+        content=$(_generate_backports_content)
+        b64=$(printf '%s' "$content" | base64 -w0)
+        out+="mkdir -p \"${p}etc/apt/sources.list.d\" && echo '$b64' | base64 -d > \"${p}etc/apt/sources.list.d/backports.sources\""$'\n'
+    else
+        out+="rm -f \"${p}etc/apt/sources.list.d/backports.sources\""$'\n'
+    fi
+
+    local f name b64
+    while IFS= read -r f; do
+        [[ -f "$f" ]] || continue
+        name=$(basename "$f")
+        b64=$(base64 -w0 < "$f")
+        out+="mkdir -p \"${p}etc/apt/sources.list.d\" && echo '$b64' | base64 -d > \"${p}etc/apt/sources.list.d/$name\""$'\n'
+    done < <(_extra_source_files)
+
+    printf '%s' "$out"
+}
+
+_port_open() {
+    local port="$1"
+    if command -v ss >/dev/null 2>&1; then
+        ss -tln 2>/dev/null | grep -q ":${port} "
+    elif command -v nc >/dev/null 2>&1; then
+        nc -z localhost "$port" 2>/dev/null
+    else
+        return 1
+    fi
+}
+
+_detect_apt_cache() {
+    [[ -n "$APT_PROXY" ]] && return 0
+    case "$USE_APT_CACHE" in
+        0|no|off|false) return 1 ;;
+        auto|1|yes|on|true) ;;
+        *) warn "unknown USE_APT_CACHE='$USE_APT_CACHE'"; return 1 ;;
+    esac
+    if _port_open 3142; then
+        APT_PROXY="http://localhost:3142"
+        return 0
+    fi
+    [[ "$USE_APT_CACHE" != "auto" ]] && \
+        warn "USE_APT_CACHE='$USE_APT_CACHE' but no service on localhost:3142"
+    return 1
+}
+
+# Emit shell commands that write/remove /etc/apt/apt.conf.d/99proxy.
+# See _sources_setup_cmds for why we use `echo` instead of `printf '%s'`.
+_apt_proxy_setup_cmd() {
+    local prefix="$1"
+    local p="${prefix}/"
+    if [[ -n "$APT_PROXY" ]]; then
+        local content b64
+        content="Acquire::http::Proxy \"$APT_PROXY\";"
+        b64=$(printf '%s' "$content" | base64 -w0)
+        printf 'mkdir -p "%setc/apt/apt.conf.d" && echo "%s" | base64 -d > "%setc/apt/apt.conf.d/99proxy"' \
+            "$p" "$b64" "$p"
+    else
+        printf 'rm -f "%setc/apt/apt.conf.d/99proxy"' "$p"
+    fi
+}
+
 _make_setup_hook() {
-    [[ -f "$KEYRING" ]] || { printf ''; return; }
-    printf 'mkdir -p "$1/etc/apt/trusted.gpg.d" && cp "%s" "$1/etc/apt/trusted.gpg.d/" 2>/dev/null || true' "$KEYRING"
+    local parts=()
+    if [[ -f "$KEYRING" ]]; then
+        parts+=("mkdir -p \"\$1/etc/apt/trusted.gpg.d\" && cp \"$KEYRING\" \"\$1/etc/apt/trusted.gpg.d/\" 2>/dev/null || true")
+    fi
+    if [[ -n "$APT_PROXY" ]]; then
+        local content b64
+        content="Acquire::http::Proxy \"$APT_PROXY\";"
+        b64=$(printf '%s' "$content" | base64 -w0)
+        parts+=("mkdir -p \"\$1/etc/apt/apt.conf.d\" && echo '$b64' | base64 -d > \"\$1/etc/apt/apt.conf.d/99proxy\"")
+    fi
+    if (( ${#parts[@]} == 0 )); then
+        printf ''
+        return
+    fi
+    local first=1 p
+    for p in "${parts[@]}"; do
+        if (( first )); then
+            printf '%s' "$p"
+            first=0
+        else
+            printf '\n%s' "$p"
+        fi
+    done
 }
 
 SDK_PKG="${SDK_PKG:-xlibre-server}"
 CHROOT_MODE="${CHROOT_MODE:-unshare}"
 REBUILD_CHROOT="${REBUILD_CHROOT:-0}"
-: "${BASE_TARBALL:=$HOME/.cache/sbuild/${SUITE}-${ARCH}.tar.zst}"
 
-# Internal profile names → out/<branch>/<profile>/ directory names.
+# Default: uncompressed .tar.  mmdebstrap on this host only supports
+# --format=tar (its --format values are auto/directory/tar/squashfs/ext2/
+# ext4/null — there is no tar.zst/tar.xz/tar.gz).
+: "${BASE_TARBALL:=$HOME/.cache/sbuild/${SUITE}-${ARCH}.tar}"
+
 PROFILES=( ${PROFILES:-modern v470 v340} )
 SDK_INDEPENDENT=( ${SDK_INDEPENDENT:-xorgproto} )
 
-# ---------------------------------------------------------------------------
-# Map internal profile names to Debian Build-Profiles (DEB_BUILD_PROFILES).
-#
-#   modern  → ""                         (stock server, no legacy Nvidia)
-#   v470    → "pkg.xlibre.legacy470"     (matches debian/control Build-Profiles:)
-#   v340    → "pkg.xlibre.legacy340"
-#
-# Unknown names pass through verbatim, so you can extend PROFILES with any
-# Debian build profile (e.g. "cross", "stage1") if a package needs it.
-# ---------------------------------------------------------------------------
 _profile_to_deb_profile() {
     case "$1" in
         modern) printf '' ;;
@@ -155,7 +294,6 @@ _profile_to_deb_profile() {
     esac
 }
 
-# Combine several comma-separated profile lists into one, deduping.
 _combine_profiles() {
     local -a arr=()
     local arg part existing dup
@@ -174,12 +312,6 @@ _combine_profiles() {
     (IFS=','; printf '%s' "${arr[*]}")
 }
 
-# ---------------------------------------------------------------------------
-# Packages baked into the base chroot tarball (in addition to the keyring).
-# Sources (all combined, deduplicated):
-#   - $CHROOT_EXTRA_PACKAGES  (space-separated, env var)
-#   - $DEBIAN_META/chroot-packages.conf (one per line, '#' comments)
-# ---------------------------------------------------------------------------
 : "${CHROOT_EXTRA_PACKAGES:=x11-xserver-utils xauth x11-utils}"
 
 _chroot_extra_packages() {
@@ -198,13 +330,14 @@ _chroot_extra_packages() {
     done < "$file"
 }
 
-# IMPORTANT: do NOT use ".packages" as the sidecar suffix — sbuild's unshare
-# chroot backend treats "<chroot>.packages" as a tar archive and will abort
-# with "failed reading 512 bytes" if it finds a plain-text file there.
-_tarball_packages_file() { printf '%s.extra-pkgs' "$BASE_TARBALL"; }
+# IMPORTANT: sbuild's unshare backend treats ANY file matching
+# "<chroot>.extra-pkgs*" as a tar archive to unpack — including our package
+# list.  Never use the ".extra-pkgs" prefix here; we use ".pkgs.list" which
+# sbuild does not match.
+_tarball_packages_list_file() { printf '%s.pkgs.list' "$BASE_TARBALL"; }
 
 _tarball_packages_check() {
-    local file; file=$(_tarball_packages_file)
+    local file; file=$(_tarball_packages_list_file)
     local desired; desired=$( { printf '%s\n' "$(_keyring_package)"; _chroot_extra_packages; } | sort -u)
     if [[ ! -f "$file" ]]; then
         warn "base tarball has no recorded package list."
@@ -234,7 +367,15 @@ warn() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] WARN: $*" >&2; }
 die()  { echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: $*" >&2; exit 1; }
 slug() { printf '%s' "$1" | tr '/' '-'; }
 
-mark()  { echo "$2" > "$RESULTS_DIR/$1"; }
+# Write a marker file.  Creates parent dirs if needed (some callers pass
+# slugs derived from branch/profile/pkg names that may once have contained
+# slashes) so that mark always succeeds.
+mark()  {
+    local p="$RESULTS_DIR/$1"
+    mkdir -p "$(dirname "$p")"
+    echo "$2" > "$p"
+}
+
 count_ok() {
     local prefix=$1 n=0 f
     for f in "$RESULTS_DIR/${prefix}".*; do
@@ -244,8 +385,115 @@ count_ok() {
 }
 
 # ===========================================================================
+# debian-meta override helpers (any-file overrides, base + per-branch)
+# ===========================================================================
+# Layout:
+#   debian-meta/<pkg>/debian/<file>              — base override (any file)
+#   debian-meta/<pkg>/branches/<branch>/<file>   — per-branch override (any file)
+#
+# The <branch> path may contain slashes (e.g. "release/25.0") while the
+# workspace tree uses a slugified form ("release-25.0").  _find_branch_override_dir
+# matches by slugifying the relative path from `branches/`.
+#
+# Priority (highest → lowest) for any file:
+#   branch override  >  base override  >  tree's own debian/
+
+# Locate the per-branch override directory for a package.  $2 is the
+# slugified branch name (e.g. release-25.0).  Prints the directory on
+# success, returns nonzero if not found.
+_find_branch_override_dir() {
+    local pkg="$1" bslug="$2"
+    local branches_root="$DEBIAN_META/$pkg/branches"
+    [[ -d "$branches_root" ]] || return 1
+
+    # Fast path: directly named after the slug (e.g. "master").
+    if [[ -d "$branches_root/$bslug" ]]; then
+        printf '%s' "$branches_root/$bslug"
+        return 0
+    fi
+
+    # General path: iterate dirs, slugify the relative path, match.
+    local dir rel
+    while IFS= read -r -d '' dir; do
+        rel="${dir#$branches_root/}"
+        if [[ "$(slug "$rel")" == "$bslug" ]]; then
+            printf '%s' "$dir"
+            return 0
+        fi
+    done < <(find "$branches_root" -mindepth 1 -type d -print0 2>/dev/null)
+
+    return 1
+}
+
+# Return the highest-priority copy of a specific file relative to the
+# debian directory.  Works for changelog, serverminver, source/format,
+# rules, control, … anything.
+#   $1 = tree (path to a workspace package directory)
+#   $2 = slugified branch name (may be empty for non-SDK builds)
+#   $3 = relative path inside debian/ (e.g. "changelog", "source/format")
+_effective_debian_file() {
+    local tree="$1" bslug="$2" rel="$3"
+    local pkg; pkg=$(basename "$(dirname "$tree")")
+    local brdir
+
+    if [[ -n "$bslug" ]] && brdir=$(_find_branch_override_dir "$pkg" "$bslug"); then
+        if [[ -f "$brdir/$rel" ]]; then
+            printf '%s' "$brdir/$rel"
+            return 0
+        fi
+    fi
+
+    if [[ -f "$DEBIAN_META/$pkg/debian/$rel" ]]; then
+        printf '%s' "$DEBIAN_META/$pkg/debian/$rel"
+        return 0
+    fi
+
+    if [[ -f "$tree/debian/$rel" ]]; then
+        printf '%s' "$tree/debian/$rel"
+        return 0
+    fi
+    return 1
+}
+
+# Apply debian-meta overrides (base + branch) on top of dest dir.
+# Any file inside debian-meta/<pkg>/debian/ or .../branches/<branch>/ is
+# copied, overwriting any same-named file in dest.  Tree's own debian/
+# content should already be in dest before calling this.
+_apply_debian_meta_overrides() {
+    local tree="$1" bslug="$2" dest="$3"
+    local pkg; pkg=$(basename "$(dirname "$tree")")
+    local base="$DEBIAN_META/$pkg/debian"
+    local brdir
+
+    if [[ -d "$base" ]]; then
+        cp -rL "$base/." "$dest/" 2>/dev/null || true
+    fi
+    if [[ -n "$bslug" ]] && brdir=$(_find_branch_override_dir "$pkg" "$bslug"); then
+        cp -rL "$brdir/." "$dest/" 2>/dev/null || true
+    fi
+}
+
+# ===========================================================================
+# Build-log archival
+# ===========================================================================
+copy_logs() {
+    local tmp_root="$1" build_out="$2" dest_dir="$3"
+    mkdir -p "$dest_dir"
+    rm -f "$dest_dir"/*.build "$dest_dir"/*.changes "$dest_dir"/source-build.log 2>/dev/null || true
+    local f
+    if [[ -n "$build_out" && -d "$build_out" ]]; then
+        for f in "$build_out"/*.build "$build_out"/*.changes; do
+            [[ -f "$f" ]] || continue
+            cp -f "$f" "$dest_dir/"
+        done
+    fi
+    if [[ -f "$tmp_root/source-build.log" ]]; then
+        cp -f "$tmp_root/source-build.log" "$dest_dir/"
+    fi
+}
+
+# ===========================================================================
 # Chroot-setup-commands script: find and install staged extra debs.
-# Runs *inside* the chroot, before apt-get build-dep.
 # ===========================================================================
 MARKER_SETUP_CMD='
 m=""
@@ -291,11 +539,32 @@ stage_extra_debs() {
 # ===========================================================================
 SBUILD_CONFIG_FILE="$RESULTS_DIR/sbuild.conf"
 
+_perl_squote() {
+    local s="$1"
+    s=$(printf '%s' "$s" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g")
+    printf "'%s'" "$s"
+}
+
 _generate_sbuild_config() {
     local components_csv keyring_pkg setup_hook
     components_csv=$(echo "$COMPONENTS" | tr ' ' ',')
     keyring_pkg=$(_keyring_package)
     setup_hook=$(_make_setup_hook)
+
+    local -a mm_args=(
+        "--mirror=$MIRROR"
+        "--components=$components_csv"
+        "--include=$keyring_pkg"
+    )
+    [[ -n "$setup_hook" ]] && mm_args+=("--setup-hook=$setup_hook")
+    if [[ -n "$APT_PROXY" ]]; then
+        mm_args+=("--aptopt=Acquire::http::Proxy \"${APT_PROXY}\";")
+    fi
+
+    local mm_args_perl="" a
+    for a in "${mm_args[@]}"; do
+        mm_args_perl+="        $(_perl_squote "$a"),"$'\n'
+    done
 
     cat > "$SBUILD_CONFIG_FILE" <<EOF
 if (-r "\$ENV{HOME}/.config/sbuild/config.pl") {
@@ -321,11 +590,7 @@ if (-r "\$ENV{HOME}/.config/sbuild/config.pl") {
 ];
 \$unshare_mmdebstrap_extra_args = [
     qr/^(${SUITE})\$/ , [
-        '--mirror=${MIRROR}',
-        '--components=${components_csv}',
-        '--include=${keyring_pkg}',
-        '--setup-hook=${setup_hook}',
-    ],
+${mm_args_perl}    ],
 ];
 EOF
     log "generated sbuild config: $SBUILD_CONFIG_FILE"
@@ -348,14 +613,13 @@ state_write() {
     mv "$tmp" "$file"
 }
 
+# Read the version of a package tree, honoring debian-meta overrides.
+# $1 = tree path, $2 = optional slugified branch name.
 tree_version() {
-    local tree="$1"
-    local pkg; pkg=$(basename "$(dirname "$tree")")
-    if [[ -e "$tree/debian/changelog" ]]; then
-        dpkg-parsechangelog -l"$tree/debian/changelog" -S Version 2>/dev/null
-    elif [[ -e "$DEBIAN_META/$pkg/debian/changelog" ]]; then
-        dpkg-parsechangelog -l"$DEBIAN_META/$pkg/debian/changelog" -S Version 2>/dev/null
-    fi
+    local tree="$1" bslug="${2:-}"
+    local changelog
+    changelog=$(_effective_debian_file "$tree" "$bslug" "changelog" 2>/dev/null) || return 0
+    dpkg-parsechangelog -l"$changelog" -S Version 2>/dev/null
 }
 tree_commit() { git -C "$1" rev-parse HEAD 2>/dev/null; }
 
@@ -373,6 +637,11 @@ check_tools() {
     if [[ "$CHROOT_MODE" == "unshare" ]]; then
         command -v mmdebstrap >/dev/null || die "missing mmdebstrap"
     fi
+    case "$BASE_TARBALL" in
+        *.tar.zst|*.tzst)
+            command -v zstd >/dev/null || die "missing zstd (needed to read $BASE_TARBALL)"
+            ;;
+    esac
     command -v gbp >/dev/null || warn "gbp not found; source builds will use dpkg-buildpackage + overlay"
 }
 
@@ -389,37 +658,110 @@ _list_tarball() {
     esac
 }
 
+# A *valid* tarball: non-empty, readable, and lists at least one of the
+# expected top-level directories.
+#
+# IMPORTANT: use `grep -c` (not `grep -q`) in the pipelines below.  `grep -q`
+# exits on the first match, which causes SIGPIPE on the writer (`printf`) when
+# the listing is large.  Under `set -o pipefail` the pipeline's exit status
+# then becomes 141 (nonzero) even though a match was found, making this
+# function reject perfectly valid tarballs.  `grep -c` reads all input, so no
+# SIGPIPE, and we test the count.
+_tarball_valid() {
+    local tarball="$1"
+    [[ -s "$tarball" ]] || return 1
+    local listing
+    listing=$(_list_tarball "$tarball")
+    [[ -n "$listing" ]] || return 1
+    local n
+    n=$(printf '%s\n' "$listing" | grep -cE '(^|/)(etc|usr|var)/' || true)
+    [[ "${n:-0}" -gt 0 ]]
+}
+
 _tarball_has_keyring() {
     local tarball="$1"
     [[ -s "$tarball" ]] || return 1
     local listing
     listing=$(_list_tarball "$tarball")
     [[ -n "$listing" ]] || return 1
-    printf '%s\n' "$listing" \
-        | grep -qE '(^|/)usr/share/keyrings/[^/]*keyring[^/]*\.gpg$|(^|/)etc/apt/trusted\.gpg\.d/[^/]*keyring[^/]*\.gpg$|(^|/)etc/apt/trusted\.gpg$' \
-        && return 0
-    return 1
+    local n
+    n=$(printf '%s\n' "$listing" \
+        | grep -cE '(^|/)usr/share/keyrings/[^/]*keyring[^/]*\.gpg$|(^|/)etc/apt/trusted\.gpg\.d/[^/]*keyring[^/]*\.gpg$|(^|/)etc/apt/trusted\.gpg$' \
+        || true)
+    [[ "${n:-0}" -gt 0 ]]
 }
 
 _migrate_old_packages_sidecar() {
     local old="${BASE_TARBALL}.packages"
     [[ -f "$old" ]] || return 0
-    if _list_tarball "$old" | grep -q .; then
-        return 0
+    local n
+    n=$(_list_tarball "$old" | grep -c . || true)
+    if [[ "${n:-0}" -gt 0 ]]; then
+        return 0   # real tar archive; leave alone
     fi
     warn "removing stale plain-text sidecar: $old"
     warn "  (sbuild treats <chroot>.packages as a tar archive — never plain text)"
     rm -f "$old"
 }
 
+# Remove stale plain-text .extra-pkgs* sidecars.  sbuild's unshare backend
+# treats ANY file matching "<chroot>.extra-pkgs*" as a tar archive to unpack;
+# leaving plain text with that prefix around causes "failed reading 512 bytes"
+# at session creation.  Real tar archives are left untouched.
+_remove_stale_extra_pkgs() {
+    local d; d=$(dirname "$BASE_TARBALL")
+    local b; b=$(basename "$BASE_TARBALL")
+    local f n
+    shopt -s nullglob
+    for f in "$d/$b.extra-pkgs" "$d/$b.extra-pkgs".*; do
+        [[ -f "$f" ]] || continue
+        n=$(_list_tarball "$f" | grep -c . || true)
+        if [[ "${n:-0}" -gt 0 ]]; then continue; fi
+        warn "removing stale plain-text sidecar: $f"
+        warn "  (sbuild treats <chroot>.extra-pkgs* as a tar archive — never plain text)"
+        rm -f "$f"
+    done
+    shopt -u nullglob
+}
+
+_purge_stale_partial_dirs() {
+    local d; d=$(dirname "$BASE_TARBALL")
+    [[ -d "$d" ]] || return 0
+    find "$d" -maxdepth 1 -type d -name '.partial.*' -exec rm -rf {} + 2>/dev/null || true
+}
+
 _chroot_create_unshare() {
+    # mmdebstrap on this host only supports --format=tar (uncompressed).
+    # Refuse to write into any other extension — writing tar data into a
+    # *.tar.zst filename produces a file sbuild cannot read.
+    case "$BASE_TARBALL" in
+        *.tar) : ;;
+        *)
+            die "BASE_TARBALL must end in .tar — this mmdebstrap only supports
+    --format=tar (uncompressed); it does not accept tar.zst/tar.xz/etc.
+      got:      $BASE_TARBALL
+      fix:      BASE_TARBALL=\$HOME/.cache/sbuild/\${SUITE}-\${ARCH}.tar
+      or:       install a newer mmdebstrap that supports compressed formats,
+                or produce the tarball externally and point BASE_TARBALL at it."
+            ;;
+    esac
+
     local components_csv keyring_pkg setup_hook
     components_csv=$(echo "$COMPONENTS" | tr ' ' ',')
     keyring_pkg=$(_keyring_package)
     setup_hook=$(_make_setup_hook)
 
     mkdir -p "$(dirname "$BASE_TARBALL")"
-    rm -f "$BASE_TARBALL" "${BASE_TARBALL}.packages"
+    _purge_stale_partial_dirs
+    rm -f "$BASE_TARBALL" "${BASE_TARBALL}.packages" \
+          "${BASE_TARBALL}.extra-pkgs" "${BASE_TARBALL}.extra-pkgs.list"
+
+    # Build into a temp dir (atomic mv on success) so a killed run cannot
+    # leave a half-written file at $BASE_TARBALL.
+    local tmpoutdir
+    tmpoutdir=$(mktemp -d "$(dirname "$BASE_TARBALL")/.partial.XXXXXX")
+    register_tmpdir "$tmpoutdir"
+    local partial="$tmpoutdir/$(basename "$BASE_TARBALL")"
 
     local -a include_list=("$keyring_pkg")
     local pkg
@@ -428,6 +770,8 @@ _chroot_create_unshare() {
     done < <(_chroot_extra_packages)
 
     log "creating base tarball (mmdebstrap): $BASE_TARBALL"
+    log "  staging file:              $partial"
+    log "  format:                    tar (uncompressed)"
     log "  OS_FAMILY=$OS_FAMILY SUITE=$SUITE MIRROR=$MIRROR"
     log "  KEYRING=$KEYRING COMPONENTS='$COMPONENTS' KEYRING_PKG=$keyring_pkg"
     log "  include packages:          ${include_list[*]}"
@@ -435,7 +779,7 @@ _chroot_create_unshare() {
     local -a args=(
         --variant=buildd
         --arch="$ARCH"
-        --format=auto
+        --format=tar
         --components="$components_csv"
         --skip=output/mknod
     )
@@ -445,7 +789,20 @@ _chroot_create_unshare() {
     done
     [[ -f "$KEYRING" ]]    && args+=(--keyring="$KEYRING")
     [[ -n "$setup_hook" ]] && args+=(--setup-hook="$setup_hook")
-    args+=( "$SUITE" "$BASE_TARBALL" "$MIRROR" )
+
+    local customize_cmds="" sc
+    sc=$(_sources_setup_cmds '$1')
+    [[ -n "$sc" ]] && customize_cmds+="$sc"$'\n'
+    if [[ -n "$APT_PROXY" ]]; then
+        local pc
+        pc=$(_apt_proxy_setup_cmd '$1')
+        [[ -n "$pc" ]] && customize_cmds+="$pc"$'\n'
+    fi
+    if [[ -n "$customize_cmds" ]]; then
+        args+=(--customize-hook="$customize_cmds")
+    fi
+
+    args+=( "$SUITE" "$partial" "$MIRROR" )
 
     (
         for fd in {3..20}; do
@@ -454,12 +811,19 @@ _chroot_create_unshare() {
         mmdebstrap "${args[@]}"
     ) || die "mmdebstrap failed"
 
-    [[ -s "$BASE_TARBALL" ]] || die "mmdebstrap produced empty tarball"
+    if ! _tarball_valid "$partial"; then
+        local sz; sz=$(stat -c %s "$partial" 2>/dev/null || echo 0)
+        die "mmdebstrap produced invalid/empty tarball ($sz bytes): $partial"
+    fi
 
-    { printf '%s\n' "${include_list[@]}"; } | sort -u > "$(_tarball_packages_file)"
+    mv -f "$partial" "$BASE_TARBALL"
+    rm -rf "$tmpoutdir"
+
+    { printf '%s\n' "${include_list[@]}"; } | sort -u > "$(_tarball_packages_list_file)"
 
     if ! _tarball_has_keyring "$BASE_TARBALL"; then
-        warn "tarball created but no apt keyring detected inside it"
+        warn "tarball is valid but contains no apt keyring"
+        warn "  inspect with: tar -tf '$BASE_TARBALL' | grep -i keyring"
     fi
     log "base tarball created: $BASE_TARBALL ($(du -h "$BASE_TARBALL" | cut -f1))"
 }
@@ -470,7 +834,8 @@ _chroot_create_schroot() {
         log "removing stale schroot configs: ${stale[*]}"
         sudo rm -f "${stale[@]}"
     fi
-    sudo rm -f "$BASE_TARBALL" "${BASE_TARBALL}.packages"
+    sudo rm -f "$BASE_TARBALL" "${BASE_TARBALL}.packages" \
+              "${BASE_TARBALL}.extra-pkgs" "${BASE_TARBALL}.extra-pkgs.list"
     [[ -f "$KEYRING" ]] || warn "archive keyring not found: $KEYRING"
 
     local -a include_list=("$(_keyring_package)")
@@ -493,7 +858,7 @@ _chroot_create_schroot() {
         "$SUITE" "$tmp/chroot" "$MIRROR" \
         || die "sbuild-createchroot failed"
 
-    { printf '%s\n' "${include_list[@]}"; } | sort -u > "$(_tarball_packages_file)"
+    { printf '%s\n' "${include_list[@]}"; } | sort -u > "$(_tarball_packages_list_file)"
 }
 
 setup_chroot() {
@@ -502,26 +867,53 @@ setup_chroot() {
     fi
 
     _migrate_old_packages_sidecar
+    _remove_stale_extra_pkgs
 
     if [[ "$REBUILD_CHROOT" == "1" ]]; then
         log "REBUILD_CHROOT=1 → rebuilding base tarball"
         _chroot_create_unshare; return
     fi
+
     if [[ -f "$BASE_TARBALL" ]]; then
+        if ! _tarball_valid "$BASE_TARBALL"; then
+            local sz; sz=$(stat -c %s "$BASE_TARBALL" 2>/dev/null || echo 0)
+            warn "base tarball is corrupt/invalid ($sz bytes): $BASE_TARBALL"
+            case "$BASE_TARBALL" in
+                *.tar)
+                    warn "  a previous run was probably interrupted"
+                    ;;
+                *)
+                    warn "  NOTE: mmdebstrap on this host only produces --format=tar."
+                    warn "  A *.tar.zst name from an earlier run is uncompressed tar"
+                    warn "  misnamed as zstd (that is why tar --zstd -tf cannot read it)."
+                    ;;
+            esac
+            warn "  removing and rebuilding"
+            rm -f "$BASE_TARBALL" "${BASE_TARBALL}.packages" \
+                  "${BASE_TARBALL}.extra-pkgs" "${BASE_TARBALL}.extra-pkgs.list"
+            if [[ "$DRY_RUN" == "1" ]]; then
+                warn "  DRY_RUN: skipping rebuild"
+                return
+            fi
+            _chroot_create_unshare
+            return
+        fi
         local age_days
         age_days=$(( ( $(date +%s) - $(stat -c %Y "$BASE_TARBALL") ) / 86400 ))
         log "base tarball OK: $BASE_TARBALL (age ${age_days}d)"
         log "  configured extra packages: $( _chroot_extra_packages | tr '\n' ' ')"
         _tarball_packages_check
         if ! _tarball_has_keyring "$BASE_TARBALL"; then
-            warn "existing tarball has no apt keyring — 'apt-get update' will fail"
+            warn "existing tarball is valid but has no apt keyring — 'apt-get update' will fail"
             warn "  set REBUILD_CHROOT=1 to recreate it"
+            warn "  inspect with: tar -tf '$BASE_TARBALL' | grep -i keyring"
         fi
         if (( age_days > 30 )); then
             warn "base tarball is ${age_days} days old — consider REBUILD_CHROOT=1"
         fi
         return
     fi
+
     if [[ "$DRY_RUN" == "1" ]]; then
         warn "base tarball missing: $BASE_TARBALL (DRY_RUN: continuing)"; return
     fi
@@ -574,47 +966,49 @@ pkg_build_profiles() {
 # ===========================================================================
 # Source preparation
 # ===========================================================================
-locate_debian_dir() {
-    local tree="$1"
-    local pkg; pkg=$(basename "$(dirname "$tree")")
-    if [[ -e "$tree/debian/changelog" ]]; then printf '%s' "$tree/debian"; return 0; fi
-    if [[ -e "$DEBIAN_META/$pkg/debian/changelog" ]]; then
-        printf '%s' "$DEBIAN_META/$pkg/debian"; return 0
-    fi
-    return 1
-}
-
+# Stage the source tree into a working directory, applying debian-meta
+# overrides (base + branch) on top of the tree's own debian/ dir.
+#
+# $1 = tree path (workspace/<pkg>/<bslug or HEAD>)
+# $2 = staging dir
+# $3 = optional slugified branch name (for SDK builds)
 prepare_source() {
-    local tree="$1" outdir="$2"
+    local tree="$1" outdir="$2" branch_slug="${3:-}"
     [[ -d "$tree" ]] || { warn "no tree: $tree"; return 1; }
     mkdir -p "$outdir"
     local build_log="$outdir/source-build.log"
+    : > "$build_log"
 
-    local debian_src=""
-    debian_src=$(locate_debian_dir "$tree") \
-        || { warn "no debian/ for $tree"; return 1; }
+    local changelog
+    changelog=$(_effective_debian_file "$tree" "$branch_slug" "changelog") \
+        || { echo "no changelog found for $tree" >>"$build_log"; \
+             warn "no changelog for $tree"; return 1; }
 
-    local version source format
-    version=$(dpkg-parsechangelog -l"$debian_src/changelog" -S Version 2>/dev/null)
-    source=$(dpkg-parsechangelog -l"$debian_src/changelog" -S Source  2>/dev/null)
+    local version source
+    version=$(dpkg-parsechangelog -l"$changelog" -S Version 2>/dev/null)
+    source=$(dpkg-parsechangelog -l"$changelog" -S Source  2>/dev/null)
     [[ -n "$version" && -n "$source" ]] \
-        || { warn "cannot parse $debian_src/changelog"; return 1; }
+        || { echo "cannot parse $changelog" >>"$build_log"; \
+             warn "cannot parse $changelog"; return 1; }
 
-    format=""
-    [[ -f "$debian_src/source/format" ]] && format=$(cat "$debian_src/source/format")
+    local format="" format_src
+    if format_src=$(_effective_debian_file "$tree" "$branch_slug" "source/format"); then
+        format=$(cat "$format_src")
+    fi
     format="${format:-3.0 (quilt)}"
 
     local ver_no_epoch="${version#*:}"
     local upstream_version="$ver_no_epoch"
     [[ "$format" == *quilt* ]] && upstream_version="${ver_no_epoch%-*}"
 
-    plog "    source: $tree (debian ← $debian_src) — $source $version [$format]"
+    plog "    source: $tree — $source $version [$format] (changelog: ${changelog#$SCRIPT_DIR/})"
 
     local workdir="$outdir/${source}-${upstream_version}"
     rm -rf "$workdir"; mkdir -p "$workdir"
     ( cd "$tree" && tar -cf - --exclude=.git --exclude=./debian . ) \
         | ( cd "$workdir" && tar -xf - ) \
-        || { warn "failed to stage upstream from $tree"; return 1; }
+        || { echo "failed to stage upstream from $tree" >>"$build_log"; \
+             warn "failed to stage upstream from $tree"; return 1; }
 
     if [[ "$format" == *quilt* ]]; then
         local orig="$outdir/${source}_${upstream_version}.orig.tar.xz"
@@ -626,12 +1020,17 @@ prepare_source() {
         fi
     fi
 
+    # Stage debian/: tree's own debian/ first, then apply overrides
+    # (base + branch), overwriting any same-named files.
     mkdir -p "$workdir/debian"
-    if ! cp -rL "$debian_src/." "$workdir/debian/" >>"$build_log" 2>&1; then
-        warn "failed to copy debian/ into staging"
-        sed 's/^/      /' "$build_log" >&2
-        return 1
+    if [[ -d "$tree/debian" ]]; then
+        if ! cp -rL "$tree/debian/." "$workdir/debian/" >>"$build_log" 2>&1; then
+            warn "failed to copy tree's debian/ into staging"
+            sed 's/^/      /' "$build_log" >&2
+            return 1
+        fi
     fi
+    _apply_debian_meta_overrides "$tree" "$branch_slug" "$workdir/debian"
 
     if ! ( cd "$workdir" && dpkg-buildpackage -S -us -uc -d -nc >>"$build_log" 2>&1 ); then
         warn "source build failed: $tree"
@@ -641,7 +1040,8 @@ prepare_source() {
 
     local dsc
     dsc=$(ls "$outdir"/*.dsc 2>/dev/null | head -n1)
-    [[ -n "$dsc" ]] || { warn "no .dsc produced from $tree"; return 1; }
+    [[ -n "$dsc" ]] || { echo "no .dsc produced" >>"$build_log"; \
+                         warn "no .dsc produced from $tree"; return 1; }
     printf '%s' "$dsc"
 }
 
@@ -657,8 +1057,18 @@ run_sbuild() {
         --no-run-piuparts
         --no-run-autopkgtest
         --no-clean-source
-        --chroot-setup-commands="$MARKER_SETUP_CMD"
     )
+
+    local src_cmds
+    src_cmds=$(_sources_setup_cmds '')
+    [[ -n "$src_cmds" ]] && args+=(--chroot-setup-commands="$src_cmds")
+
+    if [[ -n "$APT_PROXY" || -f "$BASE_TARBALL" ]]; then
+        args+=(--chroot-setup-commands="$(_apt_proxy_setup_cmd '')")
+    fi
+
+    args+=(--chroot-setup-commands="$MARKER_SETUP_CMD")
+
     local deb
     for deb in "$build_out"/.extra-debs/*.deb; do
         [[ -f "$deb" ]] || continue
@@ -672,10 +1082,6 @@ run_sbuild() {
         return 0
     fi
 
-    # Build profiles go exclusively through --profiles=; we add "nocheck"
-    # to skip dh_auto_test.  DEB_BUILD_OPTIONS=nocheck below is the standard
-    # "skip tests" toggle.  DEB_BUILD_PROFILES is NOT set in the environment
-    # (sbuild controls it via --profiles).
     DEB_BUILD_OPTIONS="${DEB_BUILD_OPTIONS:+$DEB_BUILD_OPTIONS }nocheck" \
     SBUILD_CONFIG="$SBUILD_CONFIG_FILE" sbuild "${args[@]}"
 }
@@ -732,6 +1138,7 @@ build_independent_once() {
     local pkg="$1"
     local tree="$WORKSPACE/$pkg/HEAD"
     local state="$BOOTSTRAP_REPO/.${pkg}.state"
+    local log_dest="$LOGS_DIR/_bootstrap/$pkg"
     [[ -d "$tree" ]] || { warn "$pkg: no tree at $tree"; return 0; }
 
     local version commit profiles
@@ -750,7 +1157,7 @@ build_independent_once() {
     local tmp; tmp=$(mktemp -d); register_tmpdir "$tmp"
     local dsc
     dsc=$(prepare_source "$tree" "$tmp") \
-        || { warn "$pkg: source build failed"; return 0; }
+        || { copy_logs "$tmp" "" "$log_dest"; warn "$pkg: source build failed"; return 0; }
 
     mkdir -p "$tmp/out"
 
@@ -759,7 +1166,13 @@ build_independent_once() {
     combined=$(_combine_profiles "$profiles" "nocheck")
     [[ -n "$combined" ]] && sargs+=(--profiles="$combined")
 
+    local sbuild_failed=0
     if ! run_sbuild "$dsc" "$tmp/out" "${sargs[@]}"; then
+        sbuild_failed=1
+    fi
+    copy_logs "$tmp" "$tmp/out" "$log_dest"
+
+    if [[ "$sbuild_failed" == "1" ]]; then
         warn "$pkg: sbuild failed"; return 0
     fi
 
@@ -805,7 +1218,8 @@ build_sdk_branch() {
     [[ -d "$tree" ]] || { warn "$SDK_PKG @ $branch: no tree"; return 0; }
 
     local version commit pkg_profiles
-    version=$(tree_version "$tree"); commit=$(tree_commit "$tree")
+    version=$(tree_version "$tree" "$bslug")
+    commit=$(tree_commit "$tree")
     pkg_profiles=$(pkg_build_profiles "$SDK_PKG")
     [[ -n "$version" && -n "$commit" ]] \
         || { warn "$SDK_PKG @ $branch: version/commit unreadable"; return 0; }
@@ -819,11 +1233,13 @@ build_sdk_branch() {
 
     local tmp; tmp=$(mktemp -d); register_tmpdir "$tmp"
     local dsc
-    dsc=$(prepare_source "$tree" "$tmp") \
-        || { warn "$SDK_PKG @ $branch: source failed"; mark "sdk.$bslug" fail; return 0; }
+    dsc=$(prepare_source "$tree" "$tmp" "$bslug") \
+        || { copy_logs "$tmp" "" "$LOGS_DIR/$bslug/_source/$SDK_PKG"; \
+             warn "$SDK_PKG @ $branch: source failed"; mark "sdk.$bslug" fail; return 0; }
 
     local failed=0 p
     for p in "${PROFILES[@]}"; do
+        local log_dest="$LOGS_DIR/$bslug/$p/$SDK_PKG"
         local deb_profile; deb_profile=$(_profile_to_deb_profile "$p")
         local combined
         combined=$(_combine_profiles "$pkg_profiles" "$deb_profile" "nocheck")
@@ -836,7 +1252,13 @@ build_sdk_branch() {
         [[ -n "$combined" ]] && sargs+=(--profiles="$combined")
 
         log "    $SDK_PKG @ $branch [$p] profiles='$combined'"
+        local sbuild_failed=0
         if ! run_sbuild "$dsc" "$bdir" "${sargs[@]}"; then
+            sbuild_failed=1
+        fi
+        copy_logs "$tmp" "$bdir" "$log_dest"
+
+        if [[ "$sbuild_failed" == "1" ]]; then
             warn "$SDK_PKG @ $branch [$p]: sbuild failed"
             failed=1
             continue
@@ -908,8 +1330,9 @@ dispatch_pkg() {
 
     local tree="$WORKSPACE/$pkg/HEAD"
     local dest="$OUT/$bslug/$profile"
+    local log_dest="$LOGS_DIR/$bslug/$profile/$pkg"
     local sdks; sdks=$(sdk_state_path "$bslug")
-    local tag="$bslug/$profile/$pkg"
+    local tag; tag=$(slug "$bslug/$profile/$pkg")
 
     local version commit profiles sv sc
     version=$(tree_version "$tree"); commit=$(tree_commit "$tree")
@@ -925,7 +1348,8 @@ dispatch_pkg() {
     local tmp; tmp=$(mktemp -d); register_tmpdir "$tmp"
     local dsc
     dsc=$(prepare_source "$tree" "$tmp") \
-        || { warn "$pkg @ $bslug/$profile: source failed"; mark "pkg.$tag" fail; return 0; }
+        || { copy_logs "$tmp" "" "$log_dest"; \
+             warn "$pkg @ $bslug/$profile: source failed"; mark "pkg.$tag" fail; return 0; }
 
     mkdir -p "$tmp/out"
     stage_extra_debs "$tmp/out" "$dest"
@@ -935,7 +1359,13 @@ dispatch_pkg() {
     local -a sargs=()
     [[ -n "$combined" ]] && sargs+=(--profiles="$combined")
 
+    local sbuild_failed=0
     if ! run_sbuild "$dsc" "$tmp/out" "${sargs[@]}"; then
+        sbuild_failed=1
+    fi
+    copy_logs "$tmp" "$tmp/out" "$log_dest"
+
+    if [[ "$sbuild_failed" == "1" ]]; then
         warn "$pkg @ $bslug/$profile: sbuild failed"; mark "pkg.$tag" fail; return 0
     fi
 
@@ -978,9 +1408,16 @@ run_parallel() {
 main() {
     [[ -d "$DEBIAN_META" ]] || die "missing $DEBIAN_META"
     [[ -d "$WORKSPACE"   ]] || die "missing $WORKSPACE (run 02-setup-worktress.sh)"
-    mkdir -p "$OUT" "$BOOTSTRAP_REPO"
+    mkdir -p "$OUT" "$BOOTSTRAP_REPO" "$LOGS_DIR"
 
     check_tools
+
+    if _detect_apt_cache; then
+        log "apt cache:                 enabled (proxy $APT_PROXY)"
+    else
+        log "apt cache:                 disabled"
+    fi
+
     _generate_sbuild_config
     setup_chroot
 
@@ -1020,6 +1457,9 @@ main() {
     log "Components:                $COMPONENTS"
     log "Base tarball:              $BASE_TARBALL"
     log "Chroot extra packages:     $( _chroot_extra_packages | tr '\n' ' ')"
+    log "Backports:                 $BACKPORTS (suite=${SUITE}-backports)"
+    log "Extra sources dir:         $EXTRA_SOURCES_DIR ($( _extra_source_files | wc -l ) file(s))"
+    log "Apt cache proxy:           ${APT_PROXY:-<disabled>}"
     log "SBUILD_CONFIG:             $SBUILD_CONFIG_FILE"
     log "SDK branches:              ${sdk_branches[*]}"
     local p
@@ -1033,6 +1473,7 @@ main() {
     log "Parallel jobs:             $JOBS"
     log "Chroot mode:               $CHROOT_MODE ($SUITE)"
     log "Output:                    $OUT"
+    log "Logs:                      $LOGS_DIR"
 
     if [[ ${#indep_pkgs[@]} -gt 0 ]]; then
         log "=================================================="
@@ -1092,6 +1533,7 @@ main() {
     log "  Dep package builds (ok):  $(count_ok pkg)"
     log "  Dep package builds (fail):$(( total_pkg > 0 ? total_pkg - $(count_ok pkg) : 0 ))"
     log "  Repos under:              $OUT/<branch-slug>/{$(IFS=,; echo "${PROFILES[*]}")}"
+    log "  Logs under:               $LOGS_DIR"
     log "=================================================="
 }
 
