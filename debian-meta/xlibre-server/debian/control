@@ -98,8 +98,7 @@ Depends:
  udev (>= 149) [linux-any],
  devd [kfreebsd-any],
  libegl1 [linux-any kfreebsd-any],
- ${shlibs:Depends},
- ${misc:Depends},
+ ${shlibs:Depends}, ${misc:Depends}${legacydep},
 Recommends:
  libgl1-mesa-dri (>= 7.10.2-4),
  default-logind | logind,
@@ -293,7 +292,7 @@ Depends:
  libxkbfile-dev,
  libpciaccess-dev,
  mesa-common-dev,
- ${misc:Depends},
+ ${shlibs:Depends}, ${misc:Depends}${legacydep}
 Breaks:
  xserver-xlibre-dev-legacy470,
  xserver-xlibre-dev-legacy340,
@@ -545,8 +544,7 @@ Architecture: any
 Build-Profiles: <!pkg.xlibre.legacy470> <!pkg.xlibre.legacy340>
 Depends:
  xserver-xlibre-common (>= ${source:Version}),
- ${shlibs:Depends},
- ${misc:Depends},
+ ${shlibs:Depends}, ${misc:Depends}${legacydep}
 Breaks:
  x11-common (<< 1:7.7+10~),
  xserver-xorg-core (<< 2:1.17.2-3~),

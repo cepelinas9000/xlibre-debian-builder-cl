@@ -2,6 +2,46 @@
 #
 # 03-build-all.sh — sbuild-based parallel orchestrator (refactored)
 #
+# Environment variables of interest (in addition to the original set):
+#   SBUILD_TMPDIR          Directory for sbuild/mmdebstrap/piuparts/autopkgtest
+#                          temporary files.  Unset → TMPDIR/default.
+#   USE_LVM=1              Use the schroot LVM-snapshot backend instead of the
+#                          unshare tarball backend.
+#   CHROOT_MODE=lvm        Convenience alias for USE_LVM=1, CHROOT_MODE=schroot.
+#   LVM_DEVICE             e.g. /dev/vg_name/chroot_lv  (or set LVM_VG+LVM_LV).
+#   LVM_VG / LVM_LV        Alternative to LVM_DEVICE.
+#   LVM_SNAPSHOT_SIZE      Snapshot size passed to lvcreate (default 2G).
+#   LVM_SNAPSHOT_OPTIONS   Full --size/--extents string (overrides SIZE).
+#   LVM_LOCATION           Path inside the LV filesystem (default /).
+#   LVM_CHROOT_NAME        schroot name (default ${SUITE}-${ARCH}-sbuild).
+#   LVM_CHROOT_ALIASES     schroot aliases CSV.
+#
+# ---------------------------------------------------------------------------
+# debian-meta branch overrides (IMPORTANT)
+# ---------------------------------------------------------------------------
+# Layout:
+#   debian-meta/<pkg>/debian/<file>              — base override (any file)
+#   debian-meta/<pkg>/branches/<branch>/<file>   — per-branch override (any file)
+#
+# Precedence (highest → lowest) for any file inside debian/:
+#   branch override  >  base override  >  tree's own debian/
+#
+# Branch overrides apply to:
+#   * the SDK package itself (build_sdk_branch), and
+#   * every dependent package built against that branch (dispatch_pkg).
+#
+# This matters for epoch mismatches, e.g. a dependent's
+#   Build-Depends: xserver-xlibre-dev (>= 2:1.16)
+# cannot be satisfied by an SDK deb whose Version is "25.2.4-1" (epoch 0).
+# Fix by either:
+#   (A) bumping the SDK changelog to an epoch-bearing version, e.g.
+#       debian-meta/xlibre-server/branches/release-25.2/debian/changelog
+#       with top version line "2:25.2.4-1", or
+#   (B) relaxing the dependent's constraint for that branch via
+#       debian-meta/<pkg>/branches/release-25.2/debian/control
+#       with e.g. "xserver-xlibre-dev (>= 1.0)".
+# Both fixes require dispatch_pkg to honor $bslug (see below).
+#
 
 set -euo pipefail
 
@@ -43,6 +83,36 @@ BOOTSTRAP_REPO="$OUT/_bootstrap"
 LOGS_DIR="$OUT/logs"
 
 EXTRA_SOURCES_DIR="$SCRIPT_DIR/extra-sources"
+
+# ===========================================================================
+# Temporary directory control
+# ===========================================================================
+# When SBUILD_TMPDIR is set:
+#   - TMPDIR is exported, so mktemp / mmdebstrap / piuparts / autopkgtest use it
+#   - the generated sbuild.conf sets $unshare_tmpdir_template into it
+#   - the sbuild invocation passes TMPDIR explicitly
+# When unset: everything falls back to the ambient TMPDIR (usually /tmp).
+
+SBUILD_TMPDIR="${SBUILD_TMPDIR:-}"
+if [[ -n "$SBUILD_TMPDIR" ]]; then
+    mkdir -p "$SBUILD_TMPDIR" || {
+        echo "ERROR: cannot create SBUILD_TMPDIR='$SBUILD_TMPDIR'" >&2
+        exit 1
+    }
+    if [[ ! -d "$SBUILD_TMPDIR" || ! -w "$SBUILD_TMPDIR" ]]; then
+        echo "ERROR: SBUILD_TMPDIR is not a writable directory: $SBUILD_TMPDIR" >&2
+        exit 1
+    fi
+    export TMPDIR="$SBUILD_TMPDIR"
+fi
+
+# Re-create RESULTS_DIR under TMPDIR (now that TMPDIR may be SBUILD_TMPDIR).
+_prev_results="$RESULTS_DIR"
+RESULTS_DIR=$(mktemp -d "${TMPDIR:-/tmp%/}/sbuild-results.XXXXXXXXXX")
+TMP_DIRS_FILE="$RESULTS_DIR/.tmp_dirs"
+: > "$TMP_DIRS_FILE"
+rm -rf "$_prev_results" 2>/dev/null || true
+unset _prev_results
 
 # ===========================================================================
 # OS family + host codename + mirror/keyring/components detection
@@ -277,6 +347,26 @@ SDK_PKG="${SDK_PKG:-xlibre-server}"
 CHROOT_MODE="${CHROOT_MODE:-unshare}"
 REBUILD_CHROOT="${REBUILD_CHROOT:-0}"
 
+# ---------------------------------------------------------------------------
+# LVM snapshot chroot backend (opt-in via USE_LVM=1 or CHROOT_MODE=lvm)
+# ---------------------------------------------------------------------------
+USE_LVM="${USE_LVM:-0}"
+
+LVM_DEVICE="${LVM_DEVICE:-}"
+LVM_VG="${LVM_VG:-}"
+LVM_LV="${LVM_LV:-}"
+
+LVM_SNAPSHOT_SIZE="${LVM_SNAPSHOT_SIZE:-2G}"
+LVM_SNAPSHOT_OPTIONS="${LVM_SNAPSHOT_OPTIONS:-}"
+if [[ -z "$LVM_SNAPSHOT_OPTIONS" ]]; then
+    LVM_SNAPSHOT_OPTIONS="--size ${LVM_SNAPSHOT_SIZE}"
+fi
+
+LVM_LOCATION="${LVM_LOCATION:-/}"
+
+LVM_CHROOT_NAME="${LVM_CHROOT_NAME:-${SUITE}-${ARCH}-sbuild}"
+LVM_CHROOT_ALIASES="${LVM_CHROOT_ALIASES:-${SUITE}-sbuild,${SUITE}-${ARCH},${SUITE}}"
+
 # Default: uncompressed .tar.  mmdebstrap on this host only supports
 # --format=tar (its --format values are auto/directory/tar/squashfs/ext2/
 # ext4/null — there is no tar.zst/tar.xz/tar.gz).
@@ -330,11 +420,35 @@ _chroot_extra_packages() {
     done < "$file"
 }
 
-# IMPORTANT: sbuild's unshare backend treats ANY file matching
-# "<chroot>.extra-pkgs*" as a tar archive to unpack — including our package
-# list.  Never use the ".extra-pkgs" prefix here; we use ".pkgs.list" which
-# sbuild does not match.
-_tarball_packages_list_file() { printf '%s.pkgs.list' "$BASE_TARBALL"; }
+# ---------------------------------------------------------------------------
+# Sidecar naming
+# ---------------------------------------------------------------------------
+# sbuild's unshare backend globs the cache dir for ANY file matching
+#   "<chroot>.tar*"
+# and unpacks every match as a tar archive.  So a sidecar named
+#   forky-amd64.tar.pkgs.list
+# is treated as a tar archive and fails with "failed reading 512 bytes".
+#
+# Fix: sidecars must not contain ".tar" in the filename.  Strip the .tar
+# (and any compression suffix) from the base tarball path; put sidecars
+# next to it as "<stem>.pkgs.list".  That does not match "<chroot>.tar*".
+#
+# Additionally, sbuild treats "<chroot>.extra-pkgs*" as a tar archive too.
+# Never use that prefix for sidecars.
+#
+# Given BASE_TARBALL=/path/to/forky-amd64.tar (or .tar.zst, .tar.xz, …),
+# return /path/to/forky-amd64.
+_tarball_stem() {
+    local tarball="$1"
+    local dir; dir=$(dirname "$tarball")
+    local base; base=$(basename "$tarball")
+    # Strip ".tar" and anything after (covers .tar, .tar.gz, .tar.xz, .tar.zst, …)
+    base="${base%%.tar*}"
+    printf '%s/%s' "$dir" "$base"
+}
+
+# Path of the package-list sidecar (does NOT match sbuild's <chroot>.tar* glob).
+_tarball_packages_list_file() { printf '%s.pkgs.list' "$(_tarball_stem "$BASE_TARBALL")"; }
 
 _tarball_packages_check() {
     local file; file=$(_tarball_packages_list_file)
@@ -384,6 +498,48 @@ count_ok() {
     echo "$n"
 }
 
+# ---------------------------------------------------------------------------
+# LVM helpers
+# ---------------------------------------------------------------------------
+_lvm_device() {
+    if [[ -n "$LVM_DEVICE" ]]; then
+        printf '%s' "$LVM_DEVICE"
+        return 0
+    fi
+    if [[ -n "$LVM_VG" && -n "$LVM_LV" ]]; then
+        printf '/dev/%s/%s' "$LVM_VG" "$LVM_LV"
+        return 0
+    fi
+    return 1
+}
+
+_as_root() {
+    if (( EUID == 0 )); then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
+
+_normalize_chroot_mode() {
+    # Allow CHROOT_MODE=lvm as a convenience alias.
+    if [[ "$CHROOT_MODE" == "lvm" ]]; then
+        USE_LVM=1
+        CHROOT_MODE=schroot
+        log "CHROOT_MODE=lvm → USE_LVM=1, CHROOT_MODE=schroot"
+    fi
+
+    if [[ "$USE_LVM" == "1" ]]; then
+        if [[ "$CHROOT_MODE" == "unshare" ]]; then
+            CHROOT_MODE=schroot
+            log "USE_LVM=1 → CHROOT_MODE=schroot"
+        fi
+
+        [[ "$CHROOT_MODE" == "schroot" ]] \
+            || die "USE_LVM=1 requires CHROOT_MODE=schroot or CHROOT_MODE=lvm"
+    fi
+}
+
 # ===========================================================================
 # debian-meta override helpers (any-file overrides, base + per-branch)
 # ===========================================================================
@@ -398,21 +554,16 @@ count_ok() {
 # Priority (highest → lowest) for any file:
 #   branch override  >  base override  >  tree's own debian/
 
-# Locate the per-branch override directory for a package.  $2 is the
-# slugified branch name (e.g. release-25.0).  Prints the directory on
-# success, returns nonzero if not found.
 _find_branch_override_dir() {
     local pkg="$1" bslug="$2"
     local branches_root="$DEBIAN_META/$pkg/branches"
     [[ -d "$branches_root" ]] || return 1
 
-    # Fast path: directly named after the slug (e.g. "master").
     if [[ -d "$branches_root/$bslug" ]]; then
         printf '%s' "$branches_root/$bslug"
         return 0
     fi
 
-    # General path: iterate dirs, slugify the relative path, match.
     local dir rel
     while IFS= read -r -d '' dir; do
         rel="${dir#$branches_root/}"
@@ -425,12 +576,6 @@ _find_branch_override_dir() {
     return 1
 }
 
-# Return the highest-priority copy of a specific file relative to the
-# debian directory.  Works for changelog, serverminver, source/format,
-# rules, control, … anything.
-#   $1 = tree (path to a workspace package directory)
-#   $2 = slugified branch name (may be empty for non-SDK builds)
-#   $3 = relative path inside debian/ (e.g. "changelog", "source/format")
 _effective_debian_file() {
     local tree="$1" bslug="$2" rel="$3"
     local pkg; pkg=$(basename "$(dirname "$tree")")
@@ -455,10 +600,6 @@ _effective_debian_file() {
     return 1
 }
 
-# Apply debian-meta overrides (base + branch) on top of dest dir.
-# Any file inside debian-meta/<pkg>/debian/ or .../branches/<branch>/ is
-# copied, overwriting any same-named file in dest.  Tree's own debian/
-# content should already be in dest before calling this.
 _apply_debian_meta_overrides() {
     local tree="$1" bslug="$2" dest="$3"
     local pkg; pkg=$(basename "$(dirname "$tree")")
@@ -493,32 +634,17 @@ copy_logs() {
 }
 
 # ===========================================================================
-# Chroot-setup-commands script: find and install staged extra debs.
+# Extra-deb staging (consumed by sbuild --extra-package)
 # ===========================================================================
-MARKER_SETUP_CMD='
-m=""
-for base in /build /tmp /var/lib/sbuild; do
-    [ -d "$base" ] || continue
-    found=$(find "$base" -maxdepth 5 -name .sbuild-extra-debs-marker 2>/dev/null | head -n1)
-    if [ -n "$found" ]; then m="$found"; break; fi
-done
-if [ -n "$m" ]; then
-    d=$(dirname "$m")
-    n=$(ls "$d"/*.deb 2>/dev/null | wc -l)
-    echo "[sbuild-extra-debs] marker=$m debs=$n"
-    if [ "$n" -gt 0 ]; then
-        DEBIAN_FRONTEND=noninteractive apt-get -y \
-            -o Dpkg::Options::=--force-confdef \
-            -o Dpkg::Options::=--force-confold \
-            install "$d"/*.deb
-    else
-        echo "[sbuild-extra-debs] marker found but no .deb files — nothing to do"
-    fi
-else
-    echo "[sbuild-extra-debs] no marker found (no extra debs staged)"
-fi
-'
-
+# sbuild's --extra-package creates a resolver apt_archive (visible as
+#   Get: file:/build/reproducible-path/resolver-*/apt_archive ./ Packages
+# in the sbuild log) from the listed .deb files, and the resolver sees
+# them automatically.  No in-chroot install step is needed (and none is
+# possible via --chroot-setup-commands: those run BEFORE the archive is
+# populated, so the debs are not yet visible inside the chroot).
+#
+# The staging directory is kept because run_sbuild() enumerates
+# $build_out/.extra-debs/*.deb to build the --extra-package argument list.
 stage_extra_debs() {
     local build_out="$1"; shift
     local stage="$build_out/.extra-debs"
@@ -531,7 +657,6 @@ stage_extra_debs() {
             cp -f "$deb" "$stage/"
         done
     done
-    touch "$stage/.sbuild-extra-debs-marker"
 }
 
 # ===========================================================================
@@ -566,11 +691,17 @@ _generate_sbuild_config() {
         mm_args_perl+="        $(_perl_squote "$a"),"$'\n'
     done
 
+    local tmpdir_perl=""
+    if [[ -n "${SBUILD_TMPDIR:-}" ]]; then
+        tmpdir_perl="\$unshare_tmpdir_template = $(_perl_squote "${SBUILD_TMPDIR%/}/tmp.sbuild.XXXXXXXXXX");"
+    fi
+
     cat > "$SBUILD_CONFIG_FILE" <<EOF
 if (-r "\$ENV{HOME}/.config/sbuild/config.pl") {
     do "\$ENV{HOME}/.config/sbuild/config.pl";
 }
 \$chroot_mode = "$CHROOT_MODE";
+${tmpdir_perl}
 \$environment_filter = [
     '^PATH\$',
     '^TERM\$',
@@ -637,6 +768,12 @@ check_tools() {
     if [[ "$CHROOT_MODE" == "unshare" ]]; then
         command -v mmdebstrap >/dev/null || die "missing mmdebstrap"
     fi
+    if [[ "$USE_LVM" == "1" ]]; then
+        command -v schroot >/dev/null \
+            || die "missing schroot (required for USE_LVM=1)"
+        command -v lvs >/dev/null \
+            || die "missing lvs (required for USE_LVM=1)"
+    fi
     case "$BASE_TARBALL" in
         *.tar.zst|*.tzst)
             command -v zstd >/dev/null || die "missing zstd (needed to read $BASE_TARBALL)"
@@ -691,17 +828,25 @@ _tarball_has_keyring() {
     [[ "${n:-0}" -gt 0 ]]
 }
 
+# Remove stale plain-text sidecar files that would match sbuild's
+# <chroot>.tar* tarball glob:
+#   <BASE_TARBALL>.packages       (old-old naming)
+#   <BASE_TARBALL>.pkgs.list      (previous naming — triggers the failure!)
+# Real tar archives are left alone.
 _migrate_old_packages_sidecar() {
-    local old="${BASE_TARBALL}.packages"
-    [[ -f "$old" ]] || return 0
-    local n
-    n=$(_list_tarball "$old" | grep -c . || true)
-    if [[ "${n:-0}" -gt 0 ]]; then
-        return 0   # real tar archive; leave alone
-    fi
-    warn "removing stale plain-text sidecar: $old"
-    warn "  (sbuild treats <chroot>.packages as a tar archive — never plain text)"
-    rm -f "$old"
+    local old
+    for old in "${BASE_TARBALL}.packages" "${BASE_TARBALL}.pkgs.list"; do
+        [[ -f "$old" ]] || continue
+        local n
+        n=$(_list_tarball "$old" | grep -c . || true)
+        if [[ "${n:-0}" -gt 0 ]]; then
+            continue   # real tar archive; leave alone
+        fi
+        warn "removing stale plain-text sidecar matching sbuild tarball glob: $old"
+        warn "  (sbuild treats <chroot>.tar* as a tar archive; sidecars must not contain '.tar')"
+        rm -f "$old"
+    done
+    return 0
 }
 
 # Remove stale plain-text .extra-pkgs* sidecars.  sbuild's unshare backend
@@ -754,7 +899,8 @@ _chroot_create_unshare() {
     mkdir -p "$(dirname "$BASE_TARBALL")"
     _purge_stale_partial_dirs
     rm -f "$BASE_TARBALL" "${BASE_TARBALL}.packages" \
-          "${BASE_TARBALL}.extra-pkgs" "${BASE_TARBALL}.extra-pkgs.list"
+          "${BASE_TARBALL}.extra-pkgs" "${BASE_TARBALL}.extra-pkgs.list" \
+          "${BASE_TARBALL}.pkgs.list"
 
     # Build into a temp dir (atomic mv on success) so a killed run cannot
     # leave a half-written file at $BASE_TARBALL.
@@ -835,7 +981,8 @@ _chroot_create_schroot() {
         sudo rm -f "${stale[@]}"
     fi
     sudo rm -f "$BASE_TARBALL" "${BASE_TARBALL}.packages" \
-              "${BASE_TARBALL}.extra-pkgs" "${BASE_TARBALL}.extra-pkgs.list"
+              "${BASE_TARBALL}.extra-pkgs" "${BASE_TARBALL}.extra-pkgs.list" \
+              "${BASE_TARBALL}.pkgs.list"
     [[ -f "$KEYRING" ]] || warn "archive keyring not found: $KEYRING"
 
     local -a include_list=("$(_keyring_package)")
@@ -861,11 +1008,84 @@ _chroot_create_schroot() {
     { printf '%s\n' "${include_list[@]}"; } | sort -u > "$(_tarball_packages_list_file)"
 }
 
+# Create/install an LVM-snapshot schroot config.  The base LV must already
+# contain a prepared sbuild chroot (created separately, e.g. with
+# debootstrap); this function only wires it up to sbuild via schroot.
+setup_lvm_chroot() {
+    local dev
+    dev=$(_lvm_device) \
+        || die "USE_LVM=1 requires LVM_DEVICE or both LVM_VG and LVM_LV"
+
+    [[ -b "$dev" ]] || die "LVM device not found: $dev"
+
+    if ! lvs --noheadings -o lv_name "$dev" >/dev/null 2>&1; then
+        die "not an LVM logical volume: $dev"
+    fi
+
+    command -v schroot >/dev/null \
+        || die "missing schroot (required for USE_LVM=1)"
+    [[ -n "$LVM_CHROOT_NAME" ]] \
+        || die "LVM_CHROOT_NAME must not be empty"
+
+    local conf_dir="/etc/schroot/chroot.d"
+    local conf="$conf_dir/${LVM_CHROOT_NAME}.conf"
+    local tmp_conf
+    tmp_conf=$(mktemp "${TMPDIR:-/tmp}/schroot-lvm.XXXXXX")
+
+    local alias_line=""
+    [[ -n "$LVM_CHROOT_ALIASES" ]] \
+        && alias_line="aliases=$LVM_CHROOT_ALIASES"
+
+    cat > "$tmp_conf" <<EOF
+[$LVM_CHROOT_NAME]
+description=sbuild LVM snapshot chroot ($SUITE/$ARCH)
+type=lvm-snapshot
+device=$dev
+location=$LVM_LOCATION
+groups=sbuild
+root-groups=root,sbuild
+source-groups=sbuild
+source-root-groups=root,sbuild
+mount-options=-o noatime
+lvm-snapshot-options=$LVM_SNAPSHOT_OPTIONS
+$alias_line
+run-setup-scripts=true
+run-exec-scripts=true
+EOF
+
+    if [[ "$DRY_RUN" == "1" ]]; then
+        log "DRY-RUN: would install $conf:"
+        cat "$tmp_conf"
+        rm -f "$tmp_conf"
+        return 0
+    fi
+
+    _as_root mkdir -p "$conf_dir"
+    _as_root install -m 0644 "$tmp_conf" "$conf" \
+        || die "failed to install $conf"
+    rm -f "$tmp_conf"
+
+    log "configured LVM snapshot schroot: $conf"
+    log "  device=$dev location=$LVM_LOCATION"
+    log "  lvm-snapshot-options='$LVM_SNAPSHOT_OPTIONS'"
+
+    if ! schroot -l 2>/dev/null | grep -qx "chroot:$LVM_CHROOT_NAME"; then
+        warn "schroot does not list '$LVM_CHROOT_NAME' yet; check $conf"
+    fi
+}
+
 setup_chroot() {
+    if [[ "$USE_LVM" == "1" ]]; then
+        setup_lvm_chroot
+        return
+    fi
+
     if [[ "$CHROOT_MODE" != "unshare" ]]; then
         log "chroot mode: $CHROOT_MODE (assuming chroot '$SUITE' exists)"; return
     fi
 
+    # Clean up old-sidecar names that match sbuild's <chroot>.tar* glob,
+    # plus stray .extra-pkgs* plain-text files.
     _migrate_old_packages_sidecar
     _remove_stale_extra_pkgs
 
@@ -890,7 +1110,8 @@ setup_chroot() {
             esac
             warn "  removing and rebuilding"
             rm -f "$BASE_TARBALL" "${BASE_TARBALL}.packages" \
-                  "${BASE_TARBALL}.extra-pkgs" "${BASE_TARBALL}.extra-pkgs.list"
+                  "${BASE_TARBALL}.extra-pkgs" "${BASE_TARBALL}.extra-pkgs.list" \
+                  "${BASE_TARBALL}.pkgs.list"
             if [[ "$DRY_RUN" == "1" ]]; then
                 warn "  DRY_RUN: skipping rebuild"
                 return
@@ -971,7 +1192,7 @@ pkg_build_profiles() {
 #
 # $1 = tree path (workspace/<pkg>/<bslug or HEAD>)
 # $2 = staging dir
-# $3 = optional slugified branch name (for SDK builds)
+# $3 = optional slugified branch name (for SDK builds AND dependent builds)
 prepare_source() {
     local tree="$1" outdir="$2" branch_slug="${3:-}"
     [[ -d "$tree" ]] || { warn "no tree: $tree"; return 1; }
@@ -1059,6 +1280,8 @@ run_sbuild() {
         --no-clean-source
     )
 
+    # Sources + proxy go in as chroot-setup-commands: they write files
+    # under /etc/apt/ that must exist before the resolver runs.
     local src_cmds
     src_cmds=$(_sources_setup_cmds '')
     [[ -n "$src_cmds" ]] && args+=(--chroot-setup-commands="$src_cmds")
@@ -1067,8 +1290,11 @@ run_sbuild() {
         args+=(--chroot-setup-commands="$(_apt_proxy_setup_cmd '')")
     fi
 
-    args+=(--chroot-setup-commands="$MARKER_SETUP_CMD")
-
+    # Extra debs: sbuild's --extra-package creates a resolver apt_archive
+    # (visible as Get: file:/build/reproducible-path/resolver-*/apt_archive)
+    # and the resolver sees the packages automatically.  No chroot-setup
+    # command is emitted for them: those commands run BEFORE the archive
+    # is populated, so the debs are not yet visible inside the chroot.
     local deb
     for deb in "$build_out"/.extra-debs/*.deb; do
         [[ -f "$deb" ]] || continue
@@ -1082,6 +1308,7 @@ run_sbuild() {
         return 0
     fi
 
+    TMPDIR="${SBUILD_TMPDIR:-${TMPDIR:-/tmp}}" \
     DEB_BUILD_OPTIONS="${DEB_BUILD_OPTIONS:+$DEB_BUILD_OPTIONS }nocheck" \
     SBUILD_CONFIG="$SBUILD_CONFIG_FILE" sbuild "${args[@]}"
 }
@@ -1310,8 +1537,12 @@ pkg_needs_rebuild() {
     [[ ! -f "$st"   ]] && return 0
     [[ ! -f "$sdks" ]] && return 0
 
+    # NOTE: pass $bslug so branch debian-meta overrides are honored when
+    # reading the dependent's effective version.  Without this, a
+    # branch-specific changelog/control override would never be observed
+    # here and the state comparison would always mismatch or match wrongly.
     local v c sv sc profiles
-    v=$(tree_version "$tree"); c=$(tree_commit "$tree")
+    v=$(tree_version "$tree" "$bslug"); c=$(tree_commit "$tree")
     sv=$(state_get "$sdks" version); sc=$(state_get "$sdks" commit)
     profiles=$(pkg_build_profiles "$pkg")
 
@@ -1334,8 +1565,12 @@ dispatch_pkg() {
     local sdks; sdks=$(sdk_state_path "$bslug")
     local tag; tag=$(slug "$bslug/$profile/$pkg")
 
+    # NOTE: pass $bslug to tree_version / prepare_source.  The dependent's
+    # debian-meta/<pkg>/branches/<bslug>/ overrides (e.g. a relaxed Build-
+    # Depends constraint for that branch) are applied during source prep;
+    # without $bslug those overrides would be silently ignored.
     local version commit profiles sv sc
-    version=$(tree_version "$tree"); commit=$(tree_commit "$tree")
+    version=$(tree_version "$tree" "$bslug"); commit=$(tree_commit "$tree")
     profiles=$(pkg_build_profiles "$pkg")
     sv=$(state_get "$sdks" version); sc=$(state_get "$sdks" commit)
 
@@ -1344,17 +1579,20 @@ dispatch_pkg() {
     combined=$(_combine_profiles "$profiles" "$deb_profile" "nocheck")
 
     log "    BUILD: $pkg → $bslug/$profile profiles='$combined'"
+    log "      dep ver: $version ($commit)"
+    log "      sdk ver: $sv ($sc)"
+    log "      sdk repo: $dest"
 
     local tmp; tmp=$(mktemp -d); register_tmpdir "$tmp"
     local dsc
-    dsc=$(prepare_source "$tree" "$tmp") \
+    dsc=$(prepare_source "$tree" "$tmp" "$bslug") \
         || { copy_logs "$tmp" "" "$log_dest"; \
              warn "$pkg @ $bslug/$profile: source failed"; mark "pkg.$tag" fail; return 0; }
 
     mkdir -p "$tmp/out"
     stage_extra_debs "$tmp/out" "$dest"
     local nd; nd=$(ls "$tmp/out/.extra-debs"/*.deb 2>/dev/null | wc -l)
-    plog "    staged $nd deb(s) from $bslug/$profile for in-chroot install"
+    plog "    staged $nd deb(s) from $bslug/$profile for --extra-package"
 
     local -a sargs=()
     [[ -n "$combined" ]] && sargs+=(--profiles="$combined")
@@ -1410,6 +1648,7 @@ main() {
     [[ -d "$WORKSPACE"   ]] || die "missing $WORKSPACE (run 02-setup-worktress.sh)"
     mkdir -p "$OUT" "$BOOTSTRAP_REPO" "$LOGS_DIR"
 
+    _normalize_chroot_mode
     check_tools
 
     if _detect_apt_cache; then
@@ -1460,6 +1699,7 @@ main() {
     log "Backports:                 $BACKPORTS (suite=${SUITE}-backports)"
     log "Extra sources dir:         $EXTRA_SOURCES_DIR ($( _extra_source_files | wc -l ) file(s))"
     log "Apt cache proxy:           ${APT_PROXY:-<disabled>}"
+    log "sbuild temp directory:     ${SBUILD_TMPDIR:-<TMPDIR/default>}"
     log "SBUILD_CONFIG:             $SBUILD_CONFIG_FILE"
     log "SDK branches:              ${sdk_branches[*]}"
     local p
@@ -1472,6 +1712,17 @@ main() {
     log "SDK-independent packages:  ${#indep_pkgs[@]} (${indep_pkgs[*]:-none})"
     log "Parallel jobs:             $JOBS"
     log "Chroot mode:               $CHROOT_MODE ($SUITE)"
+
+    if [[ "$USE_LVM" == "1" ]]; then
+        local lvm_dev
+        lvm_dev=$(_lvm_device || true)
+        log "LVM snapshot chroot:       $LVM_CHROOT_NAME"
+        log "  device:                  ${lvm_dev:-<unset>}"
+        log "  snapshot options:        $LVM_SNAPSHOT_OPTIONS"
+        log "  location:                $LVM_LOCATION"
+        log "  aliases:                 ${LVM_CHROOT_ALIASES:-<none>}"
+    fi
+
     log "Output:                    $OUT"
     log "Logs:                      $LOGS_DIR"
 

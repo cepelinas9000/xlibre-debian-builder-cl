@@ -58,15 +58,10 @@ Conflicts:
 Package: xserver-xlibre-video-all
 Architecture: any
 Depends:
- xserver-xlibre-video-amdgpu [!hurd-any !kfreebsd-any !s390x],
- xserver-xlibre-video-ati [!hurd-any !s390x],
- xserver-xlibre-video-fbdev [!s390x],
  xserver-xlibre-video-dummy [s390x],
- xserver-xlibre-video-nouveau [amd64 arm64 armhf i386 powerpc x32],
- xserver-xlibre-video-vesa [any-amd64 any-i386],
- xserver-xlibre-video-vmware [amd64 hurd-i386 i386 x32],
  ${misc:Depends},
 Recommends:
+ xserver-xlibre-video-amdgpu [amd64 i386 kfreebsd-any x32],
  xserver-xlibre-video-intel [amd64 i386 kfreebsd-any x32],
  xserver-xlibre-video-qxl [amd64 i386 x32],
 Replaces: xserver-xorg-driver-all

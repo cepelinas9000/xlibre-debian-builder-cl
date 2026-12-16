@@ -161,7 +161,17 @@ override_dh_install: prepare-variant-install-files
 ifeq ($(with_udeb),yes)
 	dh_install -pxserver-xlibre-core-udeb --sourcedir=debian/tmp/udeb
 endif
+ifneq (,$(PKG_SUFFIX))
+	# Legacy profile active: the unsuffixed base packages are transitional
+	# dummies and must receive NO files.  The payload goes to the flavoured
+	# packages via the symlinked .install files.
+	dh_install --remaining-packages --sourcedir=debian/tmp/main \
+		-N xserver-xlibre-core \
+		-N xserver-xlibre-dev \
+		-N xserver-xlibre-legacy
+else
 	dh_install --remaining-packages --sourcedir=debian/tmp/main
+endif
 	install -d $(CURDIR)/debian/xserver-xlibre-dev$(PKG_SUFFIX)/usr/share/xserver-xorg
 	# Extract only the major ABI version:
 	set -e; \
@@ -218,5 +228,43 @@ override_dh_clean:
 override_dh_builddeb:
 	dh_builddeb $(skip_packages)
 
-override_dh_gencontrol:
+# ---------------------------------------------------------------------------
+# Legacy (dummy) base-package support
+#
+# IMPORTANT: dpkg-gencontrol validates substvar keys against a strict
+# character class that does NOT include '_'.  The substvar therefore
+# MUST be named "legacydep" (alphanumeric only), NOT "legacy_dep".
+# The control file must reference ${legacydep}, not ${legacy_dep}.
+#
+# We always define legacydep (empty when no legacy profile is set) so
+# the control file's ${legacydep} expands cleanly in both cases.
+# We also ensure misc:Depends exists as an (empty) substvar for the
+# three dummy packages, so ${misc:Depends} does not leak verbatim
+# into the built .deb's control file.
+#
+# Finally, the udeb also needs legacydep= (empty), because the udeb
+# inherits ${legacydep} from the same control-file template and its
+# substvars file is copied from the core package before we get to
+# populate legacydep there.
+# ---------------------------------------------------------------------------
+.PHONY: prepare-legacy-dummy-substvars
+prepare-legacy-dummy-substvars:
+	@set -e; \
+	ver=$$(dpkg-parsechangelog -S Version); \
+	for pkg in xserver-xlibre-core xserver-xlibre-dev xserver-xlibre-legacy; do \
+		sf=debian/$$pkg.substvars; \
+		touch "$$sf"; \
+		sed -i '/^legacydep=/d' "$$sf"; \
+		if ! grep -q '^misc:Depends=' "$$sf" 2>/dev/null; then \
+			echo 'misc:Depends=' >> "$$sf"; \
+		fi; \
+		if [ -n "$(PKG_SUFFIX)" ]; then \
+			echo "legacydep=, $$pkg$(PKG_SUFFIX) (= $$ver)" >> "$$sf"; \
+		else \
+			echo 'legacydep=' >> "$$sf"; \
+		fi; \
+	done
+
+override_dh_gencontrol: prepare-legacy-dummy-substvars
 	dh_gencontrol $(skip_packages)
+

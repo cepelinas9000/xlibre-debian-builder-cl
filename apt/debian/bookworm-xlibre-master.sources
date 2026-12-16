@@ -1,0 +1,5 @@
+Types: deb
+URIs: file:/[ABS_PATH_TO_HERE]
+Suites: bookworm
+Components: master/modern
+Signed-By: [ABS_PATH_TO_HERE]/cepelinas9000-distros-signing-key.asc
