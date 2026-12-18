@@ -1,0 +1,5 @@
+Types: deb
+URIs: file:/@ABS_PATH_HERE@
+Suites: @SUITE@
+Components: @BRANCH@/@SDKFLAVOR@
+Signed-By: /@ABS_PATH_HERE@/cepelinas9000-distros-signing-key.asc

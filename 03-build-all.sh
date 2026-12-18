@@ -106,13 +106,17 @@ if [[ -n "$SBUILD_TMPDIR" ]]; then
     export TMPDIR="$SBUILD_TMPDIR"
 fi
 
+
 # Re-create RESULTS_DIR under TMPDIR (now that TMPDIR may be SBUILD_TMPDIR).
 _prev_results="$RESULTS_DIR"
-RESULTS_DIR=$(mktemp -d "${TMPDIR:-/tmp%/}/sbuild-results.XXXXXXXXXX")
+_tmpbase="${TMPDIR:-/tmp}"
+_tmpbase="${_tmpbase%/}"
+RESULTS_DIR=$(mktemp -d "${_tmpbase}/sbuild-results.XXXXXXXXXX")
 TMP_DIRS_FILE="$RESULTS_DIR/.tmp_dirs"
 : > "$TMP_DIRS_FILE"
 rm -rf "$_prev_results" 2>/dev/null || true
-unset _prev_results
+unset _prev_results _tmpbase
+
 
 # ===========================================================================
 # OS family + host codename + mirror/keyring/components detection
@@ -609,7 +613,16 @@ _apply_debian_meta_overrides() {
     if [[ -d "$base" ]]; then
         cp -rL "$base/." "$dest/" 2>/dev/null || true
     fi
+
     if [[ -n "$bslug" ]] && brdir=$(_find_branch_override_dir "$pkg" "$bslug"); then
+        # Log any series file the branch is overriding — a silently-missed
+        # override is painful to debug because the build still "succeeds"
+        # with the wrong patch set.
+        local sf
+        for sf in "$brdir"/patches/series "$brdir"/patches/series.*; do
+            [[ -f "$sf" ]] && \
+                plog "    branch override: patches/$(basename "$sf") ← ${sf#$DEBIAN_META/}"
+        done
         cp -rL "$brdir/." "$dest/" 2>/dev/null || true
     fi
 }
@@ -1184,6 +1197,98 @@ pkg_build_profiles() {
     printf '%s' "$result"
 }
 
+
+# ===========================================================================
+# Branch patches/series override support
+#
+# Layout (highest → lowest precedence, applied during prepare_source):
+#   debian-meta/<pkg>/branches/<branch>/patches/series        ← branch
+#   debian-meta/<pkg>/debian/patches/series                   ← base override
+#   <tree>/debian/patches/series                              ← tree
+#
+# The same rules apply to series.v340, series.v470, etc.  Whichever file
+# debian/rules ends up selecting via QUILT_SERIES (or the default "series"),
+# the branch can override it independently.
+#
+# Detection + verification happen here; the actual copy is still done by
+# _apply_debian_meta_overrides (unchanged, already generic).
+# ===========================================================================
+
+# Resolve the effective series file for a given tree/branch, honoring the
+# same precedence as _effective_debian_file.
+# $1 = tree, $2 = bslug, $3 = series basename (e.g. "series" or "series.v340")
+_effective_series_file() {
+    local tree="$1" bslug="$2" series_name="${3:-series}"
+    local pkg; pkg=$(basename "$(dirname "$tree")")
+    local brdir
+
+    if [[ -n "$bslug" ]] && brdir=$(_find_branch_override_dir "$pkg" "$bslug"); then
+        [[ -f "$brdir/patches/$series_name" ]] \
+            && { printf '%s' "$brdir/patches/$series_name"; return 0; }
+    fi
+    [[ -f "$DEBIAN_META/$pkg/debian/patches/$series_name" ]] \
+        && { printf '%s' "$DEBIAN_META/$pkg/debian/patches/$series_name"; return 0; }
+    [[ -f "$tree/debian/patches/$series_name" ]] \
+        && { printf '%s' "$tree/debian/patches/$series_name"; return 0; }
+    return 1
+}
+
+# Verify that every patch referenced in a series file exists in the final
+# debian/patches dir.  Emits warnings (not errors) so build continues and
+# quilt produces the real diagnostic.
+# $1 = series file path, $2 = patches dir (e.g. $workdir/debian/patches)
+_verify_series_patches() {
+    local series_file="$1" patches_dir="$2"
+    [[ -f "$series_file" && -d "$patches_dir" ]] || return 0
+
+    local missing=0 line patch
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z "$line" ]] && continue
+        patch="${line%% *}"     # first token, ignores quilt options
+        if [[ ! -f "$patches_dir/$patch" ]]; then
+            warn "    series ($series_file) references missing patch: $patch"
+            missing=$((missing + 1))
+        fi
+    done < "$series_file"
+
+    if (( missing > 0 )); then
+        warn "    patches dir: $patches_dir"
+        warn "    available:   $(ls "$patches_dir" 2>/dev/null | tr '\n' ' ')"
+    fi
+    return 0
+}
+
+# Detect the QUILT_SERIES basename selected by debian/rules for a build
+# profile.  Mirrors the rule in the rules file ("legacy340 → series.v340"),
+# so verification checks the right file.  Returns the series basename
+# ("series" by default, or "series.<suffix>" if the rules file would set
+# QUILT_SERIES accordingly).  Empty output = cannot determine; caller
+# should then check both.
+# $1 = rules file path, $2 = PKG_SUFFIX (e.g. "legacy340" or "")
+_rules_quilt_series_name() {
+    local rules="$1" suffix="${2:-}"
+    [[ -f "$rules" ]] || { printf ''; return 0; }
+
+    # Prefer an explicit grep over sourcing: rules files use GNU make syntax.
+    # Match  "QUILT_SERIES = <name>"  conditioned on PKG_SUFFIX=<suffix>.
+    if [[ -n "$suffix" ]]; then
+        local hit
+        hit=$(awk -v suf="$suffix" '
+            /^ifeq[[:space:]]*\([$][(]PKG_SUFFIX[)]/ { in_block=1; line=$0; next }
+            in_block && /endif/ { in_block=0; next }
+            in_block && line ~ "\\(" suf "\\)" && match($0, /QUILT_SERIES[[:space:]]*[:+]?=[[:space:]]*[^[:space:]]+/) {
+                n=split($0, p, "="); gsub(/^[[:space:]]+|[[:space:]]+$/, "", p[2]); print p[2]; exit
+            }
+        ' "$rules")
+        [[ -n "$hit" ]] && { printf '%s' "$hit"; return 0; }
+    fi
+    printf 'series'
+}
+
+
 # ===========================================================================
 # Source preparation
 # ===========================================================================
@@ -1252,6 +1357,14 @@ prepare_source() {
         fi
     fi
     _apply_debian_meta_overrides "$tree" "$branch_slug" "$workdir/debian"
+
+    local _series_file
+    shopt -s nullglob
+    for _series_file in "$workdir/debian/patches"/series "$workdir/debian/patches"/series.*; do
+        [[ -f "$_series_file" ]] || continue
+        _verify_series_patches "$_series_file" "$workdir/debian/patches"
+    done
+    shopt -u nullglob
 
     if ! ( cd "$workdir" && dpkg-buildpackage -S -us -uc -d -nc >>"$build_log" 2>&1 ); then
         warn "source build failed: $tree"

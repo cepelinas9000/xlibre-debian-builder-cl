@@ -91,7 +91,6 @@ X-Build-Profiles:
 # =============================================================================
 Package: xserver-xlibre-core
 Architecture: any
-Build-Profiles: <!pkg.xlibre.legacy470> <!pkg.xlibre.legacy340>
 Depends:
  xserver-xlibre-common (>= ${source:Version}),
  keyboard-configuration [linux-any kfreebsd-any],
@@ -108,25 +107,19 @@ Breaks:
  libgl1-mesa-dri (<< 18.0.5),
  xserver-xorg (<< 1:7.7+10~),
  systemd (<< 226-4~),
- xserver-xlibre-core-legacy470,
- xserver-xlibre-core-legacy340,
 Replaces:
  xserver-xorg-video-modesetting,
  xserver-xorg (<< 1:7.7+10~),
- xserver-xlibre-core-legacy470,
- xserver-xlibre-core-legacy340,
 Conflicts:
- xserver-xorg-core,
+ xserver-xorg-core (<< ${binary:Version}),
  xserver-xorg-input-evtouch,
- xserver-xorg-video-modesetting,
- xserver-xlibre-core-legacy470,
- xserver-xlibre-core-legacy340,
+ xserver-xorg-video-modesetting (<< ${binary:Version}),
 Provides:
- xserver-xorg-core (= 2:21.98),
+ xserver-xorg-core (= ${binary:Version}),
  xorg-video-abi-25,
  ${videoabi},
  ${inputabi},
- xserver-xorg-video-modesetting,
+ xserver-xorg-video-modesetting (= ${binary:Version}),
 Description: XLibre X server - core server
  The XLibre X server is an X server for several architectures and operating
  systems, which is derived from the XFree86 4.x series of X servers.
@@ -166,25 +159,22 @@ Breaks:
  libgl1-mesa-dri (<< 18.0.5),
  xserver-xorg (<< 1:7.7+10~),
  systemd (<< 226-4~),
- xserver-xlibre-core,
- xserver-xlibre-core-legacy340,
+ xserver-xlibre-core (<< ${binary:Version}),
 Replaces:
  xserver-xorg-video-modesetting,
  xserver-xorg (<< 1:7.7+10~),
- xserver-xlibre-core,
- xserver-xlibre-core-legacy340,
+ xserver-xlibre-core (<< ${binary:Version}),
 Conflicts:
- xserver-xorg-core,
+ xserver-xorg-core (<< ${binary:Version}),
  xserver-xorg-input-evtouch,
- xserver-xorg-video-modesetting,
- xserver-xlibre-core,
+ xserver-xorg-video-modesetting (<< ${binary:Version}),
  xserver-xlibre-core-legacy340,
 Provides:
- xserver-xorg-core (= 2:21.98),
+ xserver-xorg-core (= ${binary:Version}),
  xorg-video-abi-25,
  ${videoabi},
  ${inputabi},
- xserver-xorg-video-modesetting,
+ xserver-xorg-video-modesetting (= ${binary:Version}),
 Description: XLibre X server - core server (Nvidia legacy 470 flavour)
  The XLibre X server is an X server for several architectures and operating
  systems, which is derived from the XFree86 4.x series of X servers.
@@ -222,19 +212,16 @@ Breaks:
  libgl1-mesa-dri (<< 18.0.5),
  xserver-xorg (<< 1:7.7+10~),
  systemd (<< 226-4~),
- xserver-xlibre-core,
- xserver-xlibre-core-legacy470,
+ xserver-xlibre-core (<< ${binary:Version}),
 Replaces:
  xserver-xorg-video-modesetting,
  xserver-xorg (<< 1:7.7+10~),
- xserver-xlibre-core,
- xserver-xlibre-core-legacy470,
+ xserver-xlibre-core (<< ${binary:Version}),
 Conflicts:
  xserver-xorg-core,
  xserver-xorg-input-evtouch,
  xserver-xorg-video-modesetting,
- xserver-xlibre-core,
- xserver-xlibre-core-legacy470,
+ xserver-xlibre-core-legacy470
 Provides:
  xserver-xorg-core (= 2:21.98),
  xorg-video-abi-25,
@@ -283,7 +270,6 @@ Description: XLibre X server - core server
 # =============================================================================
 Package: xserver-xlibre-dev
 Architecture: any
-Build-Profiles: <!pkg.xlibre.legacy470> <!pkg.xlibre.legacy340>
 Depends:
  libpixman-1-dev (>= 0.27.2),
  x11proto-dev (>= 2025.1),
@@ -294,15 +280,9 @@ Depends:
  mesa-common-dev,
  ${shlibs:Depends}, ${misc:Depends}${legacydep}
 Breaks:
- xserver-xlibre-dev-legacy470,
- xserver-xlibre-dev-legacy340,
 Replaces:
- xserver-xlibre-dev-legacy470,
- xserver-xlibre-dev-legacy340,
 Conflicts:
- xserver-xorg-dev,
- xserver-xlibre-dev-legacy470,
- xserver-xlibre-dev-legacy340,
+ xserver-xorg-dev (<< ${binary:Version}),
 Provides:
  xserver-xorg-dev (= ${binary:Version}),
 Description: XLibre X server - development files
@@ -336,14 +316,13 @@ Depends:
  mesa-common-dev,
  ${misc:Depends},
 Breaks:
- xserver-xlibre-dev,
+ xserver-xlibre-dev (<< ${binary:Version}),
  xserver-xlibre-dev-legacy340,
 Replaces:
- xserver-xlibre-dev,
+ xserver-xlibre-dev (<< ${binary:Version}),
  xserver-xlibre-dev-legacy340,
 Conflicts:
- xserver-xorg-dev,
- xserver-xlibre-dev,
+ xserver-xorg-dev (<< ${binary:Version}),
  xserver-xlibre-dev-legacy340,
 Provides:
  xserver-xorg-dev (= ${binary:Version}),
@@ -377,14 +356,13 @@ Depends:
  mesa-common-dev,
  ${misc:Depends},
 Breaks:
- xserver-xlibre-dev,
+ xserver-xlibre-dev (<< ${binary:Version}),
  xserver-xlibre-dev-legacy470,
 Replaces:
- xserver-xlibre-dev,
+ xserver-xlibre-dev (<< ${binary:Version}),
  xserver-xlibre-dev-legacy470,
 Conflicts:
- xserver-xorg-dev,
- xserver-xlibre-dev,
+ xserver-xorg-dev (<< ${binary:Version}),
  xserver-xlibre-dev-legacy470,
 Provides:
  xserver-xorg-dev (= ${binary:Version}),
@@ -541,24 +519,17 @@ Description: XLibre X server - source files
 # =============================================================================
 Package: xserver-xlibre-legacy
 Architecture: any
-Build-Profiles: <!pkg.xlibre.legacy470> <!pkg.xlibre.legacy340>
 Depends:
  xserver-xlibre-common (>= ${source:Version}),
  ${shlibs:Depends}, ${misc:Depends}${legacydep}
 Breaks:
  x11-common (<< 1:7.7+10~),
  xserver-xorg-core (<< 2:1.17.2-3~),
- xserver-xlibre-legacy-legacy470,
- xserver-xlibre-legacy-legacy340,
 Replaces:
  x11-common (<< 1:7.7+10~),
  xserver-xorg-core (<< 2:1.17.2-3~),
- xserver-xlibre-legacy-legacy470,
- xserver-xlibre-legacy-legacy340,
 Conflicts:
- xserver-xorg-legacy,
- xserver-xlibre-legacy-legacy470,
- xserver-xlibre-legacy-legacy340,
+ xserver-xorg-legacy (<< ${binary:Version}),
 Provides:
  xserver-xorg-legacy (= ${binary:Version}),
 Description: setuid root XLibre server wrapper
@@ -578,16 +549,15 @@ Depends:
 Breaks:
  x11-common (<< 1:7.7+10~),
  xserver-xorg-core (<< 2:1.17.2-3~),
- xserver-xlibre-legacy,
+ xserver-xlibre-legacy (<< ${binary:Version}),
  xserver-xlibre-legacy-legacy340,
 Replaces:
  x11-common (<< 1:7.7+10~),
  xserver-xorg-core (<< 2:1.17.2-3~),
- xserver-xlibre-legacy,
+ xserver-xlibre-legacy (<< ${binary:Version}),
  xserver-xlibre-legacy-legacy340,
 Conflicts:
- xserver-xorg-legacy,
- xserver-xlibre-legacy,
+ xserver-xorg-legacy (<< ${binary:Version}),
  xserver-xlibre-legacy-legacy340,
 Provides:
  xserver-xorg-legacy (= ${binary:Version}),
@@ -610,16 +580,15 @@ Depends:
 Breaks:
  x11-common (<< 1:7.7+10~),
  xserver-xorg-core (<< 2:1.17.2-3~),
- xserver-xlibre-legacy,
+ xserver-xlibre-legacy (<< ${binary:Version}),
  xserver-xlibre-legacy-legacy470,
 Replaces:
  x11-common (<< 1:7.7+10~),
  xserver-xorg-core (<< 2:1.17.2-3~),
- xserver-xlibre-legacy,
+ xserver-xlibre-legacy (<< ${binary:Version}),
  xserver-xlibre-legacy-legacy470,
 Conflicts:
- xserver-xorg-legacy,
- xserver-xlibre-legacy,
+ xserver-xorg-legacy (<< ${binary:Version}),
  xserver-xlibre-legacy-legacy470,
 Provides:
  xserver-xorg-legacy (= ${binary:Version}),
