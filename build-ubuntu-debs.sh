@@ -18,3 +18,6 @@ rm -rf out
 SUITE=noble ./03-build-all.sh
 ./05-repo-restructure.py -I out -s noble -O /tmp/ubuntu-noble
 rm -rf out
+
+
+./05-repo-restructure.py  -I /tmp/ubuntu-noble -s noble -I /tmp/ubuntu-stonking -s stonking -I /tmp/ubuntu-resolute -s resolute -O /tmp/ubuntu-merged

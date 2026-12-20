@@ -39,6 +39,15 @@ Input layouts:
                    with .debs at <input>/<Filename field> (either shared
                    pool/<c1>/<c2>/ or suite pool pool/<suite>/<c1>/<c2>/)
 
+GPG handling:
+    - When -k is given, the passphrase is prompted once at start (getpass).
+      A `gpg`/`gpg2` wrapper is installed on PATH that prepends
+      `--pinentry-mode loopback --passphrase-file <pw>` to every gpg
+      invocation.  This makes every gpg call (ours, debsigs', dpkg-sig's)
+      non-interactive and safe for parallel signing: no pinentry prompt,
+      no reliance on gpg-agent cache TTLs or races.
+    - .deb signing runs in parallel; use -j/--jobs to cap workers.
+
 Examples:
 
     # Single suite (backwards-compatible; shared pool)
@@ -74,6 +83,7 @@ given, each suite defaults to using its own name for Origin/Label.
 """
 
 import argparse
+import getpass
 import gzip
 import hashlib
 import os
@@ -81,6 +91,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 
@@ -297,6 +308,71 @@ def detect_dists_suites(inp):
     return sorted(p.name for p in dists.iterdir() if p.is_dir())
 
 
+# ---------- GPG passphrase wrapper ----------
+
+class GpgPassphraseEnv:
+    """
+    Context manager that installs a `gpg`/`gpg2` wrapper on PATH.
+
+    The wrapper prepends `--pinentry-mode loopback --passphrase-file <pw>`
+    to every invocation, so any gpg call (ours, debsigs', dpkg-sig's) is
+    satisfied from the file, with no pinentry and no agent cache dependency.
+    Safe for parallel signing: every child process reads the same file.
+    """
+
+    def __init__(self, passphrase):
+        self.passphrase = passphrase
+        self.tmpdir = None
+        self.old_path = None
+
+    def __enter__(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="gpgwrap.")
+        pw_file = Path(self.tmpdir) / "passphrase"
+        pw_file.write_text(self.passphrase)
+        os.chmod(pw_file, 0o600)
+
+        real_gpg = shutil.which("gpg")
+        if not real_gpg:
+            shutil.rmtree(self.tmpdir, ignore_errors=True)
+            raise RuntimeError("gpg not found on PATH")
+
+        # Only add --pinentry-mode on gpg >= 2.1 (older default to loopback).
+        include_loopback = self._gpg_supports_loopback(real_gpg)
+        loopback = "--pinentry-mode loopback " if include_loopback else ""
+
+        script = (
+            "#!/bin/sh\n"
+            f'exec "{real_gpg}" {loopback}'
+            f'--passphrase-file "{pw_file}" "$@"\n'
+        )
+        for name in ("gpg", "gpg2"):
+            w = Path(self.tmpdir) / name
+            w.write_text(script)
+            w.chmod(0o755)
+
+        self.old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{self.tmpdir}{os.pathsep}{self.old_path}"
+
+    def __exit__(self, *exc):
+        if self.old_path is not None:
+            os.environ["PATH"] = self.old_path
+        if self.tmpdir:
+            shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    @staticmethod
+    def _gpg_supports_loopback(gpg_path):
+        try:
+            r = subprocess.run([gpg_path, "--version"],
+                               capture_output=True, text=True)
+            for tok in (r.stdout.splitlines()[0] if r.stdout else "").split():
+                if tok[:1].isdigit():
+                    major, minor = tok.split(".")[:2]
+                    return (int(major), int(minor)) >= (2, 1)
+        except Exception:
+            pass
+        return True  # assume modern
+
+
 # ---------- Deb signing helpers ----------
 
 def find_deb_signer():
@@ -325,6 +401,45 @@ def sign_deb(path, key, tool):
                        capture_output=True)  # best-effort; ignore failure
         subprocess.run(["dpkg-sig", "--sign", "builder", "-k", key, str(path)],
                        check=True, capture_output=True)
+
+
+def sign_debs_parallel(debs, key, tool, force_resign, max_workers=None):
+    """
+    Sign .debs concurrently.  The GpgPassphraseEnv wrapper on PATH makes
+    every gpg invocation non-interactive, so no pinentry prompt can occur
+    even when N children race.
+    """
+    if not debs:
+        return 0, 0, 0
+    if max_workers is None:
+        max_workers = max(1, min(8, os.cpu_count() or 4))
+
+    def _one(deb):
+        try:
+            if deb_is_signed(deb) and not force_resign:
+                return (deb, "already_signed")
+            sign_deb(deb, key, tool)
+            return (deb, "signed")
+        except subprocess.CalledProcessError as e:
+            msg = (e.stderr or b"").decode(errors="replace").strip()
+            return (deb, f"error: {msg or e}")
+        except Exception as e:  # noqa: BLE001
+            return (deb, f"error: {e}")
+
+    signed = already = failed = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futs = [ex.submit(_one, d) for d in debs]
+        for fut in as_completed(futs):
+            deb, status = fut.result()
+            if status == "signed":
+                signed += 1
+                print(f"signed: {deb}")
+            elif status == "already_signed":
+                already += 1
+            else:
+                failed += 1
+                print(f"warning: {deb}: {status}", file=sys.stderr)
+    return signed, already, failed
 
 
 # ---------- Release / signing ----------
@@ -496,6 +611,9 @@ def main():
                     help="sign every unsigned .deb in the pool (requires -k)")
     ap.add_argument("--force-deb-resign", action="store_true",
                     help="with -S, re-sign .debs that are already signed")
+    ap.add_argument("-j", "--jobs", type=int, default=None,
+                    help="max parallel deb-signing jobs "
+                         "(default: min(8, cpu_count))")
     ap.add_argument("-A", dest="arches", default=None,
                     help="space-separated list of arches to publish")
     ap.add_argument("--suite-pools", action="store_true",
@@ -599,6 +717,17 @@ def main():
         if not shutil.which("dpkg-deb"):
             sys.exit("error: dpkg-deb is required to check deb signatures")
 
+    # ---------- GPG passphrase + wrapper (env lives for the whole run) ----------
+    gpg_env = None
+    if args.key:
+        passphrase = getpass.getpass(f"GPG passphrase for key {args.key}: ")
+        if not passphrase:
+            sys.exit("error: empty passphrase not allowed")
+        gpg_env = GpgPassphraseEnv(passphrase)
+        gpg_env.__enter__()
+        print("note: GPG passphrase loaded via wrapper "
+              "(no pinentry prompts; safe for parallel signing)")
+
     # ---------- Process each (input, suite) pair ----------
     totals = {
         "added": 0,
@@ -609,128 +738,136 @@ def main():
         "skipped_same": 0,
     }
 
-    for inp_str, suite in work:
-        inp = Path(inp_str)
-        suite_dir = out / "dists" / suite
-        suite_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        for inp_str, suite in work:
+            inp = Path(inp_str)
+            suite_dir = out / "dists" / suite
+            suite_dir.mkdir(parents=True, exist_ok=True)
 
-        input_groups = list(discover_input_groups(inp, suite, allowed_arches))
-        if not input_groups:
-            sys.exit(f"error: no components found in {inp} "
-                     f"(expected flat <c1>/<c2>/Packages or "
-                     f"restructured dists/{suite}/...)")
+            input_groups = list(discover_input_groups(inp, suite, allowed_arches))
+            if not input_groups:
+                sys.exit(f"error: no components found in {inp} "
+                         f"(expected flat <c1>/<c2>/Packages or "
+                         f"restructured dists/{suite}/...)")
 
-        # Phase 1: copy .debs into the pool.
-        comp_data = {}
-        touched_pools = set()
+            # Phase 1: copy .debs into the pool.
+            comp_data = {}
+            touched_pools = set()
 
-        for c1, c2, arch, entries in input_groups:
-            comp = f"{c1}/{c2}"
-            pool = pool_path(out, suite, comp, suite_pools)
-            prefix = pool_prefix(suite, comp, suite_pools)
-            pool.mkdir(parents=True, exist_ok=True)
-            touched_pools.add(pool)
+            for c1, c2, arch, entries in input_groups:
+                comp = f"{c1}/{c2}"
+                pool = pool_path(out, suite, comp, suite_pools)
+                prefix = pool_prefix(suite, comp, suite_pools)
+                pool.mkdir(parents=True, exist_ok=True)
+                touched_pools.add(pool)
 
-            key = (comp, arch)
-            if key not in comp_data:
-                comp_data[key] = (pool, prefix, [])
+                key = (comp, arch)
+                if key not in comp_data:
+                    comp_data[key] = (pool, prefix, [])
 
-            for stanza, deb_src in entries:
-                pkg = get_field(stanza, "Package")
-                if deb_src is None:
-                    print(f"warning: {suite}/{comp}: {pkg} ({arch}): "
-                          f"deb not found, skipping", file=sys.stderr)
-                    totals["skipped_missing"] += 1
-                    continue
+                for stanza, deb_src in entries:
+                    pkg = get_field(stanza, "Package")
+                    if deb_src is None:
+                        print(f"warning: {suite}/{comp}: {pkg} ({arch}): "
+                              f"deb not found, skipping", file=sys.stderr)
+                        totals["skipped_missing"] += 1
+                        continue
 
-                dst = pool / deb_src.name
-                if dst.exists():
-                    if same_content(dst, deb_src):
-                        totals["skipped_same"] += 1
+                    dst = pool / deb_src.name
+                    if dst.exists():
+                        if same_content(dst, deb_src):
+                            totals["skipped_same"] += 1
+                        else:
+                            print(f"warning: {suite}/{comp}: {dst} exists with "
+                                  f"different content - skipping", file=sys.stderr)
+                            totals["skipped_collision"] += 1
+                            continue
                     else:
-                        print(f"warning: {suite}/{comp}: {dst} exists with "
-                              f"different content - skipping", file=sys.stderr)
-                        totals["skipped_collision"] += 1
+                        shutil.copy2(deb_src, dst)
+
+                    totals["added"] += 1
+                    comp_data[key][2].append(stanza)
+
+            # Phase 2: sign .debs in touched pools (parallel, non-interactive).
+            if args.sign_debs:
+                all_debs = []
+                for pool in sorted(touched_pools):
+                    all_debs.extend(sorted(pool.glob("*.deb")))
+                s, a, f = sign_debs_parallel(
+                    all_debs, args.key, deb_signer, args.force_deb_resign,
+                    max_workers=args.jobs,
+                )
+                totals["signed"] += s
+                totals["already_signed"] += a
+                if f:
+                    print(f"warning: {f} .deb(s) failed to sign",
+                          file=sys.stderr)
+
+            # Phase 3: merge stanzas + refresh hashes, write Packages.
+            for (comp, arch), (pool, prefix, stanzas) in sorted(comp_data.items()):
+                archdir = suite_dir / comp / f"binary-{arch}"
+                archdir.mkdir(parents=True, exist_ok=True)
+                existing_file = archdir / "Packages"
+                existing_text = (existing_file.read_text()
+                                 if existing_file.exists() else "")
+
+                rewritten = [rewrite_stanza(s, prefix) for s in stanzas]
+                merged = merge_stanzas(existing_text, rewritten)
+
+                refreshed = []
+                for stanza in merged:
+                    fn = get_field(stanza, "Filename")
+                    if fn:
+                        deb_path = resolve_deb_path(out, fn, pool)
+                        if deb_path:
+                            stanza = refresh_stanza_hashes(stanza, deb_path)
+                    refreshed.append(stanza)
+
+                write_packages(archdir, refreshed)
+
+            # Phase 3b: refresh existing arches not touched in this run.
+            if args.sign_debs:
+                for comp in {k[0] for k in comp_data}:
+                    comp_dir = suite_dir / comp
+                    if not comp_dir.is_dir():
                         continue
-                else:
-                    shutil.copy2(deb_src, dst)
+                    existing_arches = {
+                        p.name[len("binary-"):]
+                        for p in comp_dir.iterdir()
+                        if p.is_dir() and p.name.startswith("binary-")
+                    }
+                    touched_arches = {k[1] for k in comp_data if k[0] == comp}
+                    for arch in existing_arches - touched_arches:
+                        archdir = comp_dir / f"binary-{arch}"
+                        existing_file = archdir / "Packages"
+                        if not existing_file.is_file():
+                            continue
+                        pool = pool_path(out, suite, comp, suite_pools)
+                        refreshed = []
+                        for stanza in parse_stanzas(existing_file.read_text()):
+                            fn = get_field(stanza, "Filename")
+                            if fn:
+                                deb_path = resolve_deb_path(out, fn, pool)
+                                if deb_path:
+                                    stanza = refresh_stanza_hashes(stanza, deb_path)
+                            refreshed.append(stanza)
+                        write_packages(archdir, refreshed)
 
-                totals["added"] += 1
-                comp_data[key][2].append(stanza)
+            # Phase 4: rebuild Release for this suite.
+            all_components = discover_suite_components(suite_dir)
+            arches = discover_suite_arches(suite_dir, all_components)
+            if allowed_arches:
+                arches = {a for a in arches if a in allowed_arches}
+            arches = sorted(arches)
 
-        # Phase 2: sign .debs in touched pools.
-        if args.sign_debs:
-            for pool in sorted(touched_pools):
-                for deb in sorted(pool.glob("*.deb")):
-                    if deb_is_signed(deb) and not args.force_deb_resign:
-                        totals["already_signed"] += 1
-                        continue
-                    sign_deb(deb, args.key, deb_signer)
-                    totals["signed"] += 1
-                    print(f"signed: {deb}")
+            codename = args.codename or suite
+            build_release(suite_dir, suite, codename, all_components, arches, args.key)
 
-        # Phase 3: merge stanzas + refresh hashes, write Packages.
-        for (comp, arch), (pool, prefix, stanzas) in sorted(comp_data.items()):
-            archdir = suite_dir / comp / f"binary-{arch}"
-            archdir.mkdir(parents=True, exist_ok=True)
-            existing_file = archdir / "Packages"
-            existing_text = (existing_file.read_text()
-                             if existing_file.exists() else "")
-
-            rewritten = [rewrite_stanza(s, prefix) for s in stanzas]
-            merged = merge_stanzas(existing_text, rewritten)
-
-            refreshed = []
-            for stanza in merged:
-                fn = get_field(stanza, "Filename")
-                if fn:
-                    deb_path = resolve_deb_path(out, fn, pool)
-                    if deb_path:
-                        stanza = refresh_stanza_hashes(stanza, deb_path)
-                refreshed.append(stanza)
-
-            write_packages(archdir, refreshed)
-
-        # Phase 3b: refresh existing arches not touched in this run.
-        if args.sign_debs:
-            for comp in {k[0] for k in comp_data}:
-                comp_dir = suite_dir / comp
-                if not comp_dir.is_dir():
-                    continue
-                existing_arches = {
-                    p.name[len("binary-"):]
-                    for p in comp_dir.iterdir()
-                    if p.is_dir() and p.name.startswith("binary-")
-                }
-                touched_arches = {k[1] for k in comp_data if k[0] == comp}
-                for arch in existing_arches - touched_arches:
-                    archdir = comp_dir / f"binary-{arch}"
-                    existing_file = archdir / "Packages"
-                    if not existing_file.is_file():
-                        continue
-                    pool = pool_path(out, suite, comp, suite_pools)
-                    refreshed = []
-                    for stanza in parse_stanzas(existing_file.read_text()):
-                        fn = get_field(stanza, "Filename")
-                        if fn:
-                            deb_path = resolve_deb_path(out, fn, pool)
-                            if deb_path:
-                                stanza = refresh_stanza_hashes(stanza, deb_path)
-                        refreshed.append(stanza)
-                    write_packages(archdir, refreshed)
-
-        # Phase 4: rebuild Release for this suite.
-        all_components = discover_suite_components(suite_dir)
-        arches = discover_suite_arches(suite_dir, all_components)
-        if allowed_arches:
-            arches = {a for a in arches if a in allowed_arches}
-        arches = sorted(arches)
-
-        codename = args.codename or suite
-        build_release(suite_dir, suite, codename, all_components, arches, args.key)
-
-        print(f"[{suite}] components: {' '.join(all_components)}; "
-              f"arches: {' '.join(arches)}")
+            print(f"[{suite}] components: {' '.join(all_components)}; "
+                  f"arches: {' '.join(arches)}")
+    finally:
+        if gpg_env is not None:
+            gpg_env.__exit__(None, None, None)
 
     # ---------- Final report ----------
     print(f"Repository:    {out}")

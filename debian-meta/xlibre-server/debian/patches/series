@@ -1,3 +1,4 @@
 # XXX: Is UnloadSubModule() still buggy?
 05_Revert-Unload-submodules.diff
 06_nolisten.patch
+07_4797.diff
